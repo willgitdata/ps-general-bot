@@ -1,6 +1,6 @@
-# Tyranitar — Pokémon Showdown Battle Bot
+# Tyramitar — Pokémon Showdown Battle Bot
 
-**Codename: Tyranitar.** The project, model, and (eventually) the Showdown
+**Codename: Tyramitar.** The project, model, and (eventually) the Showdown
 ladder username use this name — the pseudo-legendary that sets the field and
 holds ground (or, name-flavored: the tyrant of the ladder).
 
