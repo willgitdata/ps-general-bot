@@ -24,7 +24,8 @@ from poke_env import AccountConfiguration, ServerConfiguration
 from poke_env.player import Player, SimpleHeuristicsPlayer
 from poke_env.battle import Battle
 
-from model.transformer import BattleTransformer, ModelConfig
+from model.transformer import BattleTransformer, ModelConfig, build_model
+from model.config import ladder_username, ladder_password
 from scripts.data_pipeline.tokenizer import (
     tokenize_state, POS_BATTLEFIELD, POS_ACTIVE, POS_MOVE,
     POS_OUR_TEAM, POS_OPP_TEAM, POS_EVENT, POS_MATCHUP,
@@ -277,7 +278,8 @@ async def evaluate(checkpoint_path: str, n_battles: int = 100,
     # Create players
     policy_player = TransformerPlayer(
         model=model, device=device, temperature=temperature,
-        account_configuration=AccountConfiguration("PolicyBot", None),
+        account_configuration=AccountConfiguration(
+            ladder_username(), ladder_password()),
         server_configuration=server_config,
         battle_format="gen9randombattle",
     )

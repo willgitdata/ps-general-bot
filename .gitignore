@@ -27,5 +27,10 @@ checkpoints/
 # OS
 .DS_Store
 
+# Secrets — never commit real credentials
+.env
+.env.*
+!.env.example
+
 # Test artifacts
 .pytest_cache/
