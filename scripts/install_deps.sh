@@ -40,7 +40,7 @@ if [[ "$(uname)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
     echo "==> adding deadsnakes for a modern Python (poke-engine needs >=3.11)"
     sudo add-apt-repository -y ppa:deadsnakes/ppa >/dev/null 2>&1
     sudo apt-get update -qq
-    sudo apt-get install -y -qq python3.12 python3.12-venv python3.12-pip >/dev/null
+    sudo apt-get install -y -qq python3.12 python3.12-venv >/dev/null
     PY="python3.12"
     vers="3.12"
     echo "==> using $("$PY" --version 2>&1)"
