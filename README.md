@@ -1,4 +1,8 @@
-# PS-General-Bot
+# Tyranitar — Pokémon Showdown Battle Bot
+
+**Codename: Tyranitar.** The project, model, and (eventually) the Showdown
+ladder username use this name — the pseudo-legendary that sets the field and
+holds ground (or, name-flavored: the tyrant of the ladder).
 
 Goal: build a **generally stronger** Gen 9 Random Battles bot than Jaxcalibur
 (reference: peak 2557 Elo / 95.3 GXE, #1 on the ladder Aug 2025).
