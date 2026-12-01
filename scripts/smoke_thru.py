@@ -240,8 +240,10 @@ def main():
     print(f"  → {mcts_result['searches_per_sec']:.1f} searches/sec ({mcts_result['elapsed_s']:.1f}s)")
     print()
 
-    # Benchmark 3: Full games
-    print(f"[3/3] Full games via Showdown ({args.games} games)...")
+    # Benchmark 3: Full games via Showdown — NOTE: server is single-threaded Node;
+    # this measures the SERVER's game pump (~10/s), NOT engine throughput.
+    # For the number that sizes self-play, use tests/test_throughput.py --runslow.
+    print(f"[3/3] Full games via Showdown ({args.games} games, server-bound)...")
     game_result = asyncio.run(bench_full_games(args.games, args.server))
     print(f"  → {game_result['games_per_sec']:.2f} games/sec ({game_result['elapsed_s']:.1f}s)")
     print(f"     avg turns/game: {game_result['avg_turns']}")

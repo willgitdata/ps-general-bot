@@ -38,9 +38,13 @@ out-simulate his entire week without writing a JAX engine.
 
 > **But caveat that must be measured, not assumed:** the worker's "~10 games/sec"
 > was measured *through the single-threaded Showdown server* (its own bottleneck).
-> **Headless poke-engine throughput is still UNMEASURED.** It could be 50+/sec/core
-> headless (5× better math) or lower than assumed. Hard gate: measure
-> `scripts/test_headless_step.py` games/sec/core directly before any commit.
+> **RESOLVED — headless throughput measured (Dec 1): 255.9 games/sec/core**
+> (`tests/test_throughput.py --runslow`). The server figure was a floor, 25× off.
+> Projected on 96 vCPUs (p4d) ≈ **24,500 games/sec — ~150× his single H100.**
+> A 100M-game run collapses from ~30h to **~1–2h on one p4d.** This is a real
+> multi-process scaling number to re-measure on the target node, but the per-core
+> gate clears decisively. Kernel: **run headless throughput as a regression test
+> before ever renting a box.**
 >
 > **If/when we later build a JAX GPU engine (the author's real moat), THEN a p5
 > (H100) is the right tool** — that's a v2 decision, not this month's. Hold it
@@ -124,11 +128,11 @@ checkpoints, maybe a few $).
 
 ## 5. Risks & de-risks
 
-1. **Headless engine throughput is unmeasured** (the biggest open unknown). A
-   single-threaded-Server figure (~10/s/core) is a floor. **Hard gate before any
-   AWS commit: benchmark `test_headless_step.py` games/sec/core headless.** If
-   it's high, the p4d math improves 5×; if low, revisit instance choice or (v2)
-   consider a JAX engine + H100.
+1. **Headless engine throughput** — now MEASURED (255.9/s/core, Dec 1). Regression
+   test added (`tests/test_throughput.py`). Remaining sub-risk: linearity across
+   many processes (GIL/process spawn overhead) — re-measure at scale on the
+   target node on a scratch config before committing, but the per-core gate clears
+   ~150× the H100 target, so this is de-risked.
 2. **Spot interruptions** — checkpoint/resume natively; game-state hashing makes
    resume cheap (already planned).
 3. **Warm-start doesn't reach 2200** — fall back to pure self-play (known
