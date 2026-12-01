@@ -60,14 +60,13 @@ echo "==> python: $("$PY" --version 2>&1)"
 # --- torch (platform-appropriate) ---
 if [[ "$(uname)" == "Darwin" ]]; then
   echo "==> torch: macOS (MPS build via default PyPI)"
-  "$PY" -m pip install --upgrade "torch>=2.15.0"
+  "$PY" -m pip install --upgrade "torch>=2.14.0"
 else
   echo "==> torch: Linux (CUDA build)"
-  if [[ -n "$TORCH_INDEX" ]]; then
-    "$PY" -m pip install --upgrade "torch>=2.15.0" --index-url "$TORCH_INDEX"
-  else
-    "$PY" -m pip install --upgrade "torch>=2.15.0"
-  fi
+  # Default to the PyTorch CUDA wheelhouse; plain PyPI tops out below current CUDA torch.
+  : "${TORCH_INDEX:=https://download.pytorch.org/whl/cu124}"
+  echo "    index: $TORCH_INDEX"
+  "$PY" -m pip install --upgrade "torch>=2.14.0" --index-url "$TORCH_INDEX" --extra-index-url https://pypi.org/simple
 fi
 
 # --- other runtime deps ---
