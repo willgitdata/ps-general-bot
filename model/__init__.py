@@ -1,4 +1,2 @@
-"""Model package: vocab, feature encoding, neural network."""
-from model.vocab import Vocab
-from model.features import BattleFeaturizer
-from model.network import PolicyValueNetwork
+"""Model package: transformer-based battle policy network."""
+from model.transformer import BattleTransformer, ModelConfig, build_model

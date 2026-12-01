@@ -323,13 +323,13 @@ class BattleFeaturizer:
         self, battle: AbstractBattle, action_idx: int
     ):
         """Convert a model action index to a poke-env BattleOrder."""
-        from poke_env.player import BattleOrder
+        from poke_env.player import SingleBattleOrder
 
         if action_idx < 4:
             # Move
             moves = battle.available_moves
             if action_idx < len(moves):
-                return BattleOrder(moves[action_idx])
+                return SingleBattleOrder(order=moves[action_idx])
             # Fallback
             return self._fallback_order(battle)
 
@@ -338,10 +338,10 @@ class BattleFeaturizer:
             move_idx = action_idx - 4
             moves = battle.available_moves
             if move_idx < len(moves) and battle.can_tera:
-                return BattleOrder(moves[move_idx], terastallize=True)
+                return SingleBattleOrder(order=moves[move_idx], terastallize=True)
             # Fallback to non-tera
             if move_idx < len(moves):
-                return BattleOrder(moves[move_idx])
+                return SingleBattleOrder(order=moves[move_idx])
             return self._fallback_order(battle)
 
         else:
@@ -349,16 +349,15 @@ class BattleFeaturizer:
             switch_idx = action_idx - 8
             switches = battle.available_switches
             if switch_idx < len(switches):
-                return BattleOrder(switches[switch_idx])
+                return SingleBattleOrder(order=switches[switch_idx])
             return self._fallback_order(battle)
 
     def _fallback_order(self, battle: AbstractBattle):
         """Pick any legal action as fallback."""
-        from poke_env.player import BattleOrder
+        from poke_env.player import SingleBattleOrder, DefaultBattleOrder
         if battle.available_moves:
-            return BattleOrder(battle.available_moves[0])
+            return SingleBattleOrder(order=battle.available_moves[0])
         if battle.available_switches:
-            return BattleOrder(battle.available_switches[0])
+            return SingleBattleOrder(order=battle.available_switches[0])
         # Last resort — this shouldn't happen
-        from poke_env.player import DefaultBattleOrder
         return DefaultBattleOrder()
