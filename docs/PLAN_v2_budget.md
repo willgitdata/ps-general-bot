@@ -153,6 +153,14 @@ checkpoints, maybe a few $).
   recipe, validated tokenizer, validated engine, measured throughput ceiling —
   so the funded run is a *formality of scale*, not an experiment.
 
+## 7. Related track — Bitter Lesson model (plan-only, not started)
+
+A parallel #1 attempt built **without** baked Pokemon knowledge, testing Rich
+Sutton's thesis: pure self-play compute + exploration vs the knowledge model.
+Follows `docs/BITTER_LESSON_PLAN.md` (phases + comparison) and
+`docs/BITTER_LESSON_TECHNICAL.md` (approach, compute, cost — est. ~$50–150 on
+our CPU engine). Queued behind the knowledge model reaching #1; no work started.
+
 ## Status
 - Phase 0 done. Phase 1 + Phase 2 running in parallel now (dispatched).
 - Engine headless-stepping verified — this doc lives alongside
