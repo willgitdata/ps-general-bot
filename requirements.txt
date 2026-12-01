@@ -1,7 +1,14 @@
-# Core dependencies — install with: uv pip install -r requirements.txt
+# Runtime dependencies for ps-general-bot.
+#
+# NOTE: torch is installed separately so it can pick a platform-appropriate
+# build (CUDA on AWS p4d, MPS/CPU on a dev Mac). See scripts/install_deps.sh.
 poke-env>=0.17.0
-torch>=2.15.0
+numpy>=1.26
 
-# poke-engine must be built from source with Rust for Gen 9:
-#   pip install -v --force-reinstall --no-cache-dir poke-engine \
-#     --config-settings="build-args=--features poke-engine/terastallization --no-default-features"
+# poke-engine is compiled (Rust) and needs the terastallization feature for
+# Gen 9. It is NOT a plain pip-install on all platforms; install_deps.sh
+# builds it from source. A prebuilt wheel may suffice on x86_64 Linux.
+
+# Test-only
+pytest>=8.0
+pytest-timeout>=2.0
