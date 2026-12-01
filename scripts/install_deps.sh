@@ -21,15 +21,30 @@ VENV_DIR="$REPO_DIR/.venv"
 
 echo "==> repo dir: $REPO_DIR"
 
-# --- system deps: a C toolchain (needed for poke-engine) + venv support ---
+# --- system deps: C toolchain (for poke-engine) + venv support ---
 if [[ "$(uname)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
   echo "==> apt: ensuring build-essential, curl, python3-venv, python3-pip"
   sudo apt-get update -qq
-  sudo apt-get install -y -qq build-essential curl python3-venv python3-pip >/dev/null
+  sudo apt-get install -y -qq build-essential curl python3-venv python3-pip software-properties-common >/dev/null
 elif [[ "$(uname)" == "Linux" ]] && command -v dnf >/dev/null 2>&1; then
   sudo dnf install -y -q gcc gcc-c++ make curl python3-pip >/dev/null
 else
   echo "==> assuming C toolchain + venv already present (macOS/other)"
+fi
+
+# --- ensure Python >= 3.11 (poke-engine uses StrEnum, needs 3.11+) ---
+vers=$("$PY" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null)
+echo "==> default python: $vers"
+if [[ "$(uname)" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
+  if [[ "$vers" < "3.11" ]]; then
+    echo "==> adding deadsnakes for a modern Python (poke-engine needs >=3.11)"
+    sudo add-apt-repository -y ppa:deadsnakes/ppa >/dev/null 2>&1
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq python3.12 python3.12-venv python3.12-pip >/dev/null
+    PY="python3.12"
+    vers="3.12"
+    echo "==> using $("$PY" --version 2>&1)"
+  fi
 fi
 
 # --- Rust (required to build poke-engine from source) ---
@@ -44,9 +59,21 @@ else
 fi
 echo "==> cargo: $(cargo --version 2>&1)"
 
-# --- venv (isolate from bare system python) ---
-if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  echo "==> creating venv at $VENV_DIR"
+# --- venv (isolate from bare system python); rebuild if stale/python-bumped ---
+VENV_PY="$VENV_DIR/bin/python"
+NEED_REBUILD=0
+if [[ ! -x "$VENV_PY" ]]; then
+  NEED_REBUILD=1
+else
+  vv=$("$VENV_PY" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null)
+  if [[ "$vv" != "$vers" ]]; then
+    echo "==> existing venv is python $vv but target is $vers; rebuilding"
+    NEED_REBUILD=1
+  fi
+fi
+if [[ "$NEED_REBUILD" == "1" ]]; then
+  echo "==> creating venv at $VENV_DIR (python $vers)"
+  rm -rf "$VENV_DIR"
   "$PY" -m venv "$VENV_DIR"
 fi
 # shellcheck disable=SC1091
