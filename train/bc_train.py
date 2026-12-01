@@ -113,6 +113,11 @@ def eval_epoch(model: BattleTransformer, loader: DataLoader,
 
         policy_logits = outputs["policy_logits"]
         actions = actions.clamp(0, policy_logits.shape[-1] - 1)
+        # Fix masked-out target actions
+        for i in range(actions.shape[0]):
+            a = actions[i].item()
+            if policy_logits[i, a].item() == float('-inf'):
+                policy_logits[i, a] = policy_logits[i].max().item() - 10.0
         policy_loss = F.cross_entropy(policy_logits, actions)
         value_loss = F.binary_cross_entropy(outputs["value"], won)
         loss = policy_loss + 0.5 * value_loss
