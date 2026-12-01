@@ -1,0 +1,23 @@
+# Dependencies
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Showdown server (cloned locally, don't commit)
+pokemon-showdown/
+engine/ps-server/
+
+# Experiment outputs (keep notes.md, ignore large data)
+experiments/*/results/
+experiments/*/*.json
+!experiments/*/notes.md
+
+# Data
+data/*.bin
+data/*.pt
+data/*.pkl
+data/*.csv
+
+# OS
+.DS_Store

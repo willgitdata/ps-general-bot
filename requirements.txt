@@ -1,0 +1,7 @@
+# Core dependencies — install with: uv pip install -r requirements.txt
+poke-env>=0.17.0
+torch>=2.15.0
+
+# poke-engine must be built from source with Rust for Gen 9:
+#   pip install -v --force-reinstall --no-cache-dir poke-engine \
+#     --config-settings="build-args=--features poke-engine/terastallization --no-default-features"
