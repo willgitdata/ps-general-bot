@@ -13,11 +13,16 @@ experiments/*/results/
 experiments/*/*.json
 !experiments/*/notes.md
 
-# Data
+# Data — keep vocab/manifest source, ignore big/regenerable artifacts
 data/*.bin
 data/*.pt
 data/*.pkl
 data/*.csv
+data/processed/
+data/replays/raw/
+
+# Model checkpoints (regenerable, large)
+checkpoints/
 
 # OS
 .DS_Store
