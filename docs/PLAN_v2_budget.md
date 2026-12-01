@@ -23,37 +23,54 @@ only ~100–150 ELO). We don't match that compute-to-beat; we beat it three ways
    consistency) **plus** headless battle-stepping (`scripts/test_headless_step.py`),
    which is the offline self-play primitive. Real Gen 9 data is built in.
 
-## 1. Why the budget model changed (the insight)
+## 1. Why the budget model changed (the insight — revised after re-reading the author's page)
 
-Our engine 	is **CPU-bound**, not GPU-bound: poke-engine is Rust, ~10
-games/sec/core; the neural net is tiny (8.5M → maybe 30–60M params; fits in
-<1GB). So **the game simulation, not the GPU, is the scarce resource.** We need
-*a lot of vCPUs*, and only *some* GPU. That inverts the usual "rent the biggest
-GPU" instinct — and it's exactly why the AWS instance choice below is right.
+Jaxcalibur's "week on one H100" is NOT a hard floor — it's a ceiling we beat with
+commodity vCPUs. The author's own page: the H100 was fast because he wrote a
+**pure-JAX engine that runs the battles on the GPU**, not because of the chip per se.
+
+His engine's measured throughput: ~100M games / ~7 days = **~165 games/sec on 1 H100 GPU**
+(the H100 was mostly a game-simulator, not a network-trainer — the net is 8.5M params).
+
+Our engine (poke-engine, Rust, CPU) at even ~10 games/sec/core × 96 vCPUs (p4d)
+= **~960 games/sec — ~6× his single-H100 throughput, at 2.6× lower price.** We
+out-simulate his entire week without writing a JAX engine.
+
+> **But caveat that must be measured, not assumed:** the worker's "~10 games/sec"
+> was measured *through the single-threaded Showdown server* (its own bottleneck).
+> **Headless poke-engine throughput is still UNMEASURED.** It could be 50+/sec/core
+> headless (5× better math) or lower than assumed. Hard gate: measure
+> `scripts/test_headless_step.py` games/sec/core directly before any commit.
+>
+> **If/when we later build a JAX GPU engine (the author's real moat), THEN a p5
+> (H100) is the right tool** — that's a v2 decision, not this month's. Hold it
+> until we have the headless number.
 
 ### Instance choice (verified Dec 1, 2026)
 
 | Instance | vCPU | GPU | On-demand | **Spot (lowest)** | Fit for our workload |
 |---|---|---|---|---|---|
 | **p4d.24xlarge** | **96** | 8× A100 40GB | $21.96/hr | **~$8.60/hr** (us-east-2) | **BEST**: 96 vCPU sim farm + bundled GPU |
-| p5.48xlarge | 192 | 8× H100 80GB | $55.04/hr | ~$20.00/hr | Overkill GPU; 2× vCPU but 2.3× price |
-| p5.4xlarge | 16 | 1× H100 | $6.88/hr | ~$4.67/hr | Only 16 vCPU — sim-starved |
-
-The p5.48xlarge's 8 GPUs are waste for an 8.5M-param net, and the single-H100
-p5.4xlarge can't feed enough parallel game sims. **p4d.24xlarge spot is the sweet
-spot: 96 cores of game throughput with 8 A100s bundled for the network.** If we
-up-scale the model later (60M+), 8 A100s still cover it trivially (transformer
-doesn't need H100 at this size).
+| p5.48xlarge | 192 | 8× H100 80GB | $55.04/hr | ~$20.00/hr | Only if we build a JAX engine (v2) |
+| p5.4xlarge | 16 | 1× H100 | $6.88/hr | ~$4.67/hr | Only 16 vCPU — sim-starved for a CPU engine |
 
 ### What $380 buys on p4d spot (~$8.60/hr)
 
-- **~90 vCPU-cores** running poke-engine sims in parallel (workers) ≈ 700–950
-  games/sec.
-- 100M self-play games ≈ **~30 hrs ≈ $200–260** (Jaxcalibur's full scale).
-- 20–40M warm-started refinement games ≈ **~8–12 hrs ≈ $70–105**.
+- **~96 vCPU-cores** running poke-engine sims in parallel ≈ 700–1,000 games/sec
+  (at 10/core; **up to 5× higher if headless is faster** — the pending measurement).
+- **100M self-play games ≈ ~24–30 hrs ≈ $200–260** — *beats* Jaxcalibur's week.
+- **20–40M warm-started refinement games ≈ ~8–12 hrs ≈ $70–105**.
 
 So the budget covers **either** the full Jaxcalibur-scale run **or** a warm-started
 refinement *plus* a second scaled attempt. That is the deciding economics.
+
+## 1b. Model-size strategy — revised to follow the author's own finding
+
+The page says: *"smaller networks trained for longer outperformed larger networks
+trained for fewer steps."* This **contradicts our earlier plan to scale 12M→60M**.
+Revise: **keep the model ~8.5–12M params and train it the longest** — spend the
+same budget on more games/steps, not a wider net. Model size is demoted to a
+secondary knob; training duration/games is the primary one.
 
 ## 2. Phased plan with zero-spend rule
 
@@ -107,9 +124,11 @@ checkpoints, maybe a few $).
 
 ## 5. Risks & de-risks
 
-1. **Python-bound CPU engine is the throughput ceiling.** Mitigate: run many
-   parallel p4d vCPU workers; start a JAX-engine port only if T1 underperforms
-   on throughput (a v2 effort, not this month's).
+1. **Headless engine throughput is unmeasured** (the biggest open unknown). A
+   single-threaded-Server figure (~10/s/core) is a floor. **Hard gate before any
+   AWS commit: benchmark `test_headless_step.py` games/sec/core headless.** If
+   it's high, the p4d math improves 5×; if low, revisit instance choice or (v2)
+   consider a JAX engine + H100.
 2. **Spot interruptions** — checkpoint/resume natively; game-state hashing makes
    resume cheap (already planned).
 3. **Warm-start doesn't reach 2200** — fall back to pure self-play (known
@@ -118,6 +137,8 @@ checkpoints, maybe a few $).
 5. **Local M4 can't prove full-scale throughput** — the smoke test in Phase 4a
    measures games/sec on p4d-equivalent cores via a scratch config *before* the
    real final run, so T1 is never wasted.
+6. **Over-scaling the model (author's own trap)** — don't chase 30–60M params.
+   Keep ~8.5–12M and train longest; more games beats a wider net.
 
 ## 6. The decode: "beat it" = survive past its ceiling, spend when it matters
 
