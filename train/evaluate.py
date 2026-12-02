@@ -211,12 +211,23 @@ class TransformerPlayer(Player):
                 action_mask[0, 4 + i] = 1.0  # tera + move
 
         team_list = list(battle.team.values())
+        # Switch actions in training labels + the model's switch head use TEAM
+        # slot index (preprocess: action = 8 + team_slot). So mask 8+j for each
+        # bench mon at team slot j, and execution below must map the model's
+        # action 8+j back to that same mon by slot identity, NOT by
+        # available_switches[] position (different index space -> phantom
+        # actions that fell to random).
+        slot_of = {}
+        for j, tmon in enumerate(team_list):
+            slot_of[id(tmon)] = j
         for i, mon in enumerate(available_switches):
-            # Find mon's index in team
-            for j, tmon in enumerate(team_list):
-                if tmon.species == mon.species and j < 4:
-                    action_mask[0, 8 + j] = 1.0
-                    break
+            j = slot_of.get(id(mon))
+            if j is None:
+                # fallback: match by species (rare duplicates ambiguous, ok)
+                j = next((k for k, t in enumerate(team_list) if t.species == mon.species
+                         and id(t) != id(battle.active_pokemon)), i)
+            if j is not None and j < 4:
+                action_mask[0, 8 + j] = 1.0
 
         action_mask = action_mask.to(self.device)
 
@@ -265,11 +276,19 @@ class TransformerPlayer(Player):
             if move_idx < len(available_moves) and battle.can_tera:
                 return self.create_order(available_moves[move_idx], terastallize=True)
         else:
-            # Switch
-            switch_idx = action - 8
-            # Map back to available switches
-            if switch_idx < len(available_switches):
-                return self.create_order(available_switches[switch_idx])
+            # Switch: action 8+j -> bench mon at TEAM slot j (matches mask and
+            # training labels). Map back to the available_switches entry whose
+            # team slot is j; do NOT index available_switches by (action-8).
+            switch_j = action - 8
+            if 0 <= switch_j < 4:
+                for sw in available_switches:
+                    # find team slot of this bench mon
+                    slot = next((k for k, t in enumerate(team_list) if id(t) == id(sw)), None)
+                    if slot == switch_j:
+                        return self.create_order(sw)
+            # fallback: if team-slot mapping missed, try index-if-valid
+            if switch_j < len(available_switches):
+                return self.create_order(available_switches[switch_j])
 
         # Fallback
         return self.choose_random_move(battle)
