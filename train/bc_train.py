@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, random_split
 
 from model.transformer import BattleTransformer, ModelConfig, build_model
-from scripts.data_pipeline.tokenizer import BattleDataset
+from scripts.data_pipeline.tokenizer import BattleDataset, NUM_ACTIONS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("bc_train")
@@ -59,7 +59,14 @@ def train_epoch(model: BattleTransformer, loader: DataLoader,
             a = actions[i].item()
             if policy_logits[i, a].item() == float('-inf'):
                 policy_logits[i, a] = policy_logits[i].max().item() - 10.0
-        policy_loss = F.cross_entropy(policy_logits, actions)
+        # Class-weighted cross-entropy: inverse frequency per action. The raw
+        # BC data is degenerate (66% moves, 0% tera) -> unweighted CE mode-
+        # collapses to "always move 1". Weights make rare classes (switches,
+        # tera) count: w = total / (n_classes * count[c] + eps).
+        ce_weights = getattr(model, "_class_weights", None)
+        if ce_weights is None:
+            ce_weights = torch.ones(policy_logits.shape[-1], device=device)
+        policy_loss = F.cross_entropy(policy_logits, actions, weight=ce_weights)
 
         # Value loss (BCE on win probability)
         value_loss = F.binary_cross_entropy(outputs["value"], won)
@@ -166,6 +173,18 @@ def train(args):
     train_ds, val_ds = random_split(dataset, [train_size, val_size])
     logger.info(f"Train: {train_size}, Val: {val_size}")
 
+    # Class-balanced weights for the action head (fixes mode collapse toward
+    # the majority move class; rare classes like switches/tera get real signal).
+    if args.class_weighted:
+        counts = torch.zeros(NUM_ACTIONS)
+        step = max(1, len(train_ds) // 2000)
+        for i in range(0, len(train_ds), step):
+            counts[int(train_ds[i]["action"])] += 1
+        counts = counts.clamp_min(1.0)
+        w = counts.sum() / (NUM_ACTIONS * counts)
+        model._class_weights = w.to(device)
+        logger.info(f"Class weights: {w.tolist()}")
+
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                               num_workers=0, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
@@ -268,6 +287,9 @@ def main():
     parser.add_argument("--n-heads", type=int, default=8)
     parser.add_argument("--n-layers", type=int, default=10)
     parser.add_argument("--d-ff", type=int, default=384)
+    parser.add_argument("--class-weighted", action="store_true",
+                        help="Inverse-frequency weight the action CE loss (fixes "
+                             "mode collapse from imbalanced replay actions)")
     args = parser.parse_args()
     train(args)
 

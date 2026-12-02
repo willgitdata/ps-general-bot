@@ -231,9 +231,18 @@ class TransformerPlayer(Player):
         logits = logits.masked_fill(action_mask[0] == 0, float("-inf"))
         logits = logits.float()
 
-        # At least one legal action is finite; subtract the true max (NOT
-        # clamp_min(0), which breaks when legal logits are negative) for
-        # numerically-stable softmax.
+        # If everything is -inf (rare: fully-masked position), fall back to
+        # random legal play instead of NaN-ing softmax.
+        if not torch.isfinite(logits).any():
+            legal = (action_mask[0] == 1).nonzero(as_tuple=True)[0]
+            if legal.numel():
+                logger.warning("all logits -inf; uniform over legal actions")
+                return self._choose_uniform_legal(battle, action_mask)
+            logger.warning("no legal actions in mask; pure random")
+            return self.choose_random_move(battle)
+
+        # subtract the true max (NOT clamp_min(0), which breaks when legal
+        # logits are negative) for numerically-stable softmax.
         logits = logits - logits.max()
 
         # Apply temperature
@@ -263,6 +272,26 @@ class TransformerPlayer(Player):
                 return self.create_order(available_switches[switch_idx])
 
         # Fallback
+        return self.choose_random_move(battle)
+
+    def _choose_uniform_legal(self, battle, action_mask):
+        """Pick uniformly among legal actions (no policy needed), mirroring how
+        legal actions are ordered in _choose_move_model: moves 0-3, tera 4-7,
+        switches 8-11."""
+        legal = (action_mask[0] == 1).nonzero(as_tuple=True)[0].tolist()
+        moves = battle.available_moves
+        switches = battle.available_switches
+        from random import randint
+        a = legal[randint(0, len(legal) - 1)]
+        if a < min(4, len(moves)):
+            return self.create_order(moves[a])
+        if a < 8:
+            mi = a - 4
+            if mi < len(moves) and battle.can_tera:
+                return self.create_order(moves[mi], terastallize=True)
+        si = a - 8
+        if si < len(switches):
+            return self.create_order(switches[si])
         return self.choose_random_move(battle)
 
 
