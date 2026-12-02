@@ -39,11 +39,13 @@ logger = logging.getLogger(__name__)
 
 def collect_heuristic_games(
     n_games: int, seed: int = 0
-) -> tuple[list, list]:
+) -> tuple[list, list, list]:
     """Play n_games heuristic-vs-heuristic headless; return (features_list,
-    actions_list) — features from BOTH sides, collected by replaying each
-    game with the state bridge at every decision point. The heuristic is
-    stateless, so replay decisions are identical to the live game."""
+    actions_list, values_list). Features/actions from BOTH sides (so the policy
+    learns to be the heuristic from either side); value targets = the terminal
+    win outcome of each side's own perspective (1.0 if that side won, else 0.0),
+    so the warm-start also bootstraps the VALUE head that PPO needs — a random
+    value prior is why self-play PPO destroyed the warm policy."""
     from engine.selfplay import active_mon, game_over, _sample_branch
     from engine.selfplay import force_switch_move, heuristic_action
     from engine.wrapper import result_branches, apply_branch
@@ -51,10 +53,12 @@ def collect_heuristic_games(
     from engine.state_bridge import build_featurizer
 
     fz = build_featurizer(VocabSet.build(gen=9))
-    out_feats, out_acts = [], []
+    out_feats, out_acts, out_vals = [], [], []
     for g in range(n_games):
         team1, team2 = sample_team_pair(seed * 100000 + g)
         state = build_state(team1, team2)
+        # stash (feat, action, side) per decision so value can be tagged after
+        game_samples = []  # (feat, action, side)
         for turn in range(200):
             over = game_over(state)
             if over is not None:
@@ -68,14 +72,24 @@ def collect_heuristic_games(
                 f = fz.featurize(state, side, turn=turn)
                 a = move_str_to_action(fz, state, side, move)
                 if a is not None:
-                    out_feats.append(f)
-                    out_acts.append(a)
+                    game_samples.append((f, a, side))
             try:
                 branches = result_branches(state, m1, m2)
             except ValueError:
                 break
             state = apply_branch(state, _sample_branch(branches))
-    return out_feats, out_acts
+        # Determine outcome: 1 = side_one won, 2 = side_two won, 0 = draw
+        over = game_over(state)
+        if over is None:
+            # hit turn cap or broken mid-game
+            s1_alive = any(m.hp > 0 for m in state.side_one.pokemon)
+            s2_alive = any(m.hp > 0 for m in state.side_two.pokemon)
+            over = 1 if (s1_alive and not s2_alive) else 2 if (s2_alive and not s1_alive) else 0
+        for f, a, side in game_samples:
+            out_feats.append(f)
+            out_acts.append(a)
+            out_vals.append(1.0 if (side == 1 and over == 1) or (side == 2 and over == 2) else 0.0)
+    return out_feats, out_acts, out_vals
 
 
 def move_str_to_action(fz, state, side, move_str: str):
@@ -131,13 +145,13 @@ def main():
     # 1) collect supervision
     t0 = time.time()
     logger.info(f"collecting {args.bc_games} heuristic self-play games (headless)...")
-    feats, acts = [], []
+    feats, acts, vals = [], [], []
     # chunk to bound memory: 4 chunks of bc_games/4
     chunk = max(1, args.bc_games // 4)
     for c in range(0, args.bc_games, chunk):
         n = min(chunk, args.bc_games - c)
-        f, a = collect_heuristic_games(n, seed=args.seed + c)
-        feats.extend(f); acts.extend(a)
+        f, a, v = collect_heuristic_games(n, seed=args.seed + c)
+        feats.extend(f); acts.extend(a); vals.extend(v)
         logger.info(f"  chunk {c // chunk}: {len(f)} samples (total {len(acts)})")
     elapsed = time.time() - t0
     logger.info(f"collected {len(acts)} supervision samples in {elapsed:.0f}s "
@@ -151,32 +165,36 @@ def main():
     fld = torch.stack([f["field"] for f in feats])
     amask = torch.stack([f["action_mask"] for f in feats])
     acts_t = torch.tensor(acts, dtype=torch.long)
+    vals_t = torch.tensor(vals, dtype=torch.float32)
     logger.info(f"pids {tuple(pids.shape)} pcont {tuple(pcont.shape)} "
                 f"field {tuple(fld.shape)} mask {tuple(amask.shape)} acts {acts_t.shape}")
 
-    ds = TensorDataset(pids, pcont, fld, amask, acts_t)
+    ds = TensorDataset(pids, pcont, fld, amask, acts_t, vals_t)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5)
 
-    # 2) BC train
+    # 2) BC train (policy CE + value BCE so PPO starts with a real value prior)
     import torch.nn.functional as F
     best_acc = 0.0
     for ep in range(args.epochs):
         model.train()
         tot_loss = 0.0; tot = 0; hits = 0
         n_batches = 0
-        for p, pc, fl, am, ac in dl:
-            p, pc, fl, am, ac = p.to(device), pc.to(device), fl.to(device), am.to(device), ac.to(device)
+        for p, pc, fl, am, ac, vl in dl:
+            p, pc, fl, am, ac, vl = (p.to(device), pc.to(device), fl.to(device),
+                                     am.to(device), ac.to(device), vl.to(device))
             out = model(p, pc, fl, am)
             lg = out.policy_logits
-            loss = F.cross_entropy(lg, ac)
+            pol_loss = F.cross_entropy(lg, ac)
+            val_loss = F.binary_cross_entropy(out.value.squeeze(-1), vl)
+            loss = pol_loss + 0.5 * val_loss
             opt.zero_grad(); loss.backward(); opt.step()
-            tot_loss += loss.item(); n_batches += 1
+            tot_loss += pol_loss.item(); n_batches += 1
             with torch.no_grad():
                 hits += (lg.argmax(1) == ac).sum().item()
             tot += ac.shape[0]
         acc = hits / max(tot, 1)
-        logger.info(f"BC epoch {ep}: loss {tot_loss/max(n_batches,1):.4f} acc {acc:.3f}")
+        logger.info(f"BC epoch {ep}: policy_loss {tot_loss/max(n_batches,1):.4f} acc {acc:.3f}")
         if acc > best_acc:
             best_acc = acc
             torch.save({"model": model.state_dict(), "epoch": ep, "bc_acc": acc,
