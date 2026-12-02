@@ -102,7 +102,7 @@ def battle_to_state_dict(battle: Battle, pov: str = "p1") -> dict:
             "ability": mon.ability if mon.ability else "",
             "types": [str(t).split(".")[-1].lower() for t in mon.types if t],
             "boosts": dict(mon.boosts) if mon.boosts else {"atk": 0, "def": 0, "spa": 0, "spd": 0, "spe": 0, "accuracy": 0, "evasion": 0},
-            "terastallized": str(mon.tera_type).split(".")[-1].lower() if mon.terastallized else "",
+            "terastallized": str(mon.tera_type).split(".")[-1].lower() if getattr(mon, "is_terastallized", False) else "",
             "is_active": mon.species == active_species,
             "slot": i,
         }
