@@ -226,9 +226,17 @@ class TransformerPlayer(Player):
 
         logits = outputs["policy_logits"][0]
 
+        # Numerical stability: subtract max and mask illegal actions before
+        # softmax, so -inf masked logits and large magnitudes can't produce NaN.
+        logits = logits.masked_fill(action_mask[0] == 0, float("-inf"))
+        logits = logits.float()
+
         # Apply temperature
         if self.temperature > 0:
-            probs = torch.softmax(logits / self.temperature, dim=-1)
+            logits = logits - logits.max().clamp_min(0.0)
+            probs = torch.softmax(logits / max(self.temperature, 1e-6), dim=-1)
+            probs = probs.clamp_min(1e-8)
+            probs = probs / probs.sum()
             action = torch.multinomial(probs, 1).item()
         else:
             action = logits.argmax().item()
