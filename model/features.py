@@ -55,8 +55,14 @@ BOOST_DIM = 7
 #   boosts(7) + tera_type(20) + flags(4) = 65
 POKEMON_CONT_DIM = 1 + NUM_STATUS + NUM_TYPES + STAT_DIM + BOOST_DIM + NUM_TYPES + 4
 
-# Per-move continuous: bp(1) + acc(1) + pp_frac(1) + cat(3) + type(20) + priority(1) = 27
-MOVE_CONT_DIM = 1 + 1 + 1 + 3 + NUM_TYPES + 1
+# Per-move continuous: bp(1) + acc(1) + pp_frac(1) + cat(3) + type(20) + priority(1)
+#   + matchup: type_mult vs opp-active(1) + est_damage vs opp-active(1) = 29
+# The matchup feats are the reason this Featurizer can reproduce the heuristic's
+# damage-based move choice (Jaxcalibur: "matchup tokens, each containing damage
+# calcs for a pair of Pokémon"). Without them the net must rediscover the type
+# chart from static features, which caps move-select BC near ~70%.
+MATCHUP_MOVE_FEATS = 2
+MOVE_CONT_DIM = (1 + 1 + 1 + 3 + NUM_TYPES + 1) + MATCHUP_MOVE_FEATS
 
 # Field features: weather(9) + field(15) + our_sc(24) + opp_sc(24) + turn(1) = 73
 FIELD_DIM = NUM_WEATHER + NUM_FIELD + NUM_SIDE_COND * 2 + 1

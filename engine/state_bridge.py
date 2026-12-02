@@ -87,15 +87,28 @@ class HeadlessFeaturizer:
         pids = torch.zeros(2, NUM_POKEMON_SLOTS, POKEMON_ID_DIM, dtype=torch.long)
         pcont = torch.zeros(2, NUM_POKEMON_SLOTS, POKEMON_TOTAL_CONT)
 
+        # The opponent's ACTIVE mon (may be None/fainted) — needed for each
+        # active mon's per-move matchup-damage features (Jaxcalibur matchup).
+        def _active_mon(side):
+            idx = int(side.active_index)
+            if 0 <= idx < len(side.pokemon) and side.pokemon[idx].hp > 0:
+                return side.pokemon[idx]
+            return None
+
         for i, (side, known) in enumerate([(side_self, True), (side_opp, False)]):
             slots = self._order_team(side)
+            other_active = _active_mon(side_opp if i == 0 else side_self)
             for j, mon in enumerate(slots):
                 if mon is None:
                     continue
                 if not known and not self._revealed(side, mon):
                     # Unrevealed: leave zeros (network learns "unknown")
                     continue
-                ids, cont = self._encode_pokemon(mon, side)
+                # matchup features only meaningful for the active mon vs the
+                # other side's active; bench mons get zeros (their damage comes
+                # later after a switch).
+                opp_for_matchup = other_active if j == 0 else None
+                ids, cont = self._encode_pokemon(mon, side, opp_for_matchup)
                 pids[i, j] = ids
                 pcont[i, j] = cont
 
@@ -143,7 +156,8 @@ class HeadlessFeaturizer:
                 continue
         return vocab.unk_idx()
 
-    def _encode_pokemon(self, mon: poke_engine.Pokemon, side) -> tuple:
+    def _encode_pokemon(self, mon: poke_engine.Pokemon, side,
+                        opp_active: Optional[poke_engine.Pokemon] = None) -> tuple:
         ids = torch.zeros(POKEMON_ID_DIM, dtype=torch.long)
         cont = torch.zeros(POKEMON_TOTAL_CONT)
 
@@ -220,6 +234,18 @@ class HeadlessFeaturizer:
                 if ti >= 0:
                     cont[moff + 6 + ti] = 1.0
                 cont[moff + 6 + NUM_TYPES] = (attrs.get("priority", 0) or 0) / 7.0
+                # --- matchup-damage features (off at 6+NUM_TYPES+1, +2) ---
+                # Give the net the move-quality signal the heuristic optimizes:
+                #   type_mult vs opp active, and estimated damage vs opp active.
+                # This unblocks move-selection BC (was ~70%; the net couldn't
+                # rediscover the damage formula from static features).
+                if opp_active is not None and opp_active.hp > 0:
+                    from engine.game_data import (damage_multiplier,
+                                                  estimate_move_damage)
+                    md = attrs.get("type", "Normal").upper()
+                    cont[moff + 6 + NUM_TYPES + 1] = damage_multiplier(md, opp_active) / 4.0
+                    est = estimate_move_damage(mv.id, mon, opp_active)
+                    cont[moff + 6 + NUM_TYPES + 2] = min(1.0, est / 2000.0)
 
         return ids, cont
 

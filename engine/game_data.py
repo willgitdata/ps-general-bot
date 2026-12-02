@@ -131,21 +131,91 @@ def load_species_types() -> dict[str, tuple[str, str]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# damage estimate (shared by the heuristic port and the featurizer's matchup
+# features so both see the SAME move-quality signal)
+# ---------------------------------------------------------------------------
+_TYPE_CHART_CACHE = None
+
+
+def _type_chart():
+    global _TYPE_CHART_CACHE
+    if _TYPE_CHART_CACHE is None:
+        _TYPE_CHART_CACHE = load_type_chart()
+    return _TYPE_CHART_CACHE
+
+
+def _types_upper(mon) -> list[str]:
+    return [t.upper() for t in mon.types if t and t.lower() != "typeless"]
+
+
+def damage_multiplier(attacking_type: str, defender) -> float:
+    """defender takes this multiplier from an attack of `attacking_type`."""
+    chart = _type_chart()
+    mult = 1.0
+    for t in _types_upper(defender):
+        mult *= chart.get(t, {}).get(attacking_type.upper(), 1.0)
+    return mult
+
+
+def _stat(mon, stat: str) -> int:
+    return {
+        "atk": mon.attack, "spa": mon.special_attack, "def": mon.defense,
+        "spd": mon.special_defense, "spe": mon.speed,
+    }.get(stat, mon.attack)
+
+
+def estimate_move_damage(move_id: str, attacker, defender) -> float:
+    """Heuristic-style move-quality estimate vs `defender`:
+    base_power * STAB * type_mult * physical/special ratio.
+    Mirrors SimpleHeuristicsPlayer's scoring so the featurizer's matchup
+    features carry the SAME signal the heuristic optimizes."""
+    attrs = load_move_attrs().get(move_id.lower(), {})
+    bp = attrs.get("bp", 0) or 0
+    mtype = (attrs.get("type") or "Normal").upper()
+    cat = attrs.get("category", "Status")
+    if cat == "Physical":
+        ratio = _stat(attacker, "atk") / max(_stat(defender, "def"), 1)
+    elif cat == "Special":
+        ratio = _stat(attacker, "spa") / max(_stat(defender, "spd"), 1)
+    else:
+        ratio = 1.0
+    stab = 1.5 if mtype in _types_upper(attacker) else 1.0
+    return bp * stab * ratio * damage_multiplier(mtype, defender)
+
+
+_MOVE_ATTRS_CACHE: dict[str, dict] | None = None
+_TYPE_CHART_FULL_CACHE: dict[str, dict[str, float]] | None = None
+
+
 def load_move_attrs() -> dict[str, dict]:
+    # Module-level memoization: estimate_move_damage calls this PER-MOVE per
+    # featurize, so reading the 1.1MB JSON from disk every call was an ~8x
+    # self-play slowdown (875 -> 104 samples/s). Load once.
+    global _MOVE_ATTRS_CACHE
+    if _MOVE_ATTRS_CACHE is not None:
+        return _MOVE_ATTRS_CACHE
     if CACHE.exists():
-        return json.loads(CACHE.read_text())
+        _MOVE_ATTRS_CACHE = json.loads(CACHE.read_text())
+        return _MOVE_ATTRS_CACHE
     attrs = build_move_attrs()
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(attrs, indent=1))
+    _MOVE_ATTRS_CACHE = attrs
     return attrs
 
 
 def load_type_chart() -> dict[str, dict[str, float]]:
+    global _TYPE_CHART_FULL_CACHE
+    if _TYPE_CHART_FULL_CACHE is not None:
+        return _TYPE_CHART_FULL_CACHE
     if TYPECHART_CACHE.exists():
-        return json.loads(TYPECHART_CACHE.read_text())
+        _TYPE_CHART_FULL_CACHE = json.loads(TYPECHART_CACHE.read_text())
+        return _TYPE_CHART_FULL_CACHE
     chart = build_type_chart()
     TYPECHART_CACHE.parent.mkdir(parents=True, exist_ok=True)
     TYPECHART_CACHE.write_text(json.dumps(chart, indent=1))
+    _TYPE_CHART_FULL_CACHE = chart
     return chart
 
 
