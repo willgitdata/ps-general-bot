@@ -1,0 +1,358 @@
+"""Headless self-play PPO trainer — the M1 signal generator.
+
+Runs games entirely on poke_engine (no Showdown server, no hangs):
+  epoch loop:
+    1. play N self-play games (both sides = current policy, temp exploration)
+    2. records_to_batch (headless; dict-shaped features)
+    3. PPOTrainer.train_on_batch
+    4. every eval_freq epochs: eval vs headless SimpleHeuristicsPlayer port
+       (same algorithm + type chart as the server heuristic = honest M1 ruler)
+    5. checkpoint (+ optional server-eval later for final gate)
+
+Jaxcalibur lessons honored (article + our ppo.py already implements):
+  - PPO + GAE, undiscounted 1/0 reward  [ppo.py]
+  - entropy + KL-to-uniform          [ppo.py]
+  - small network, trained long       [PolicyValueNetwork small by default]
+  - no search during self-play        [search is Phase-3]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import time
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from engine.selfplay import (
+    GameRecord, StepRecord, heuristic_policy, nn_policy, play_game,
+)
+from engine.state_bridge import build_featurizer
+from engine.wrapper import build_state
+from model.features import NUM_ACTIONS
+from model.network import PolicyValueNetwork
+from model.vocab import VocabSet
+from train.ppo import PPOConfig, PPOTrainer, RolloutBatch
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Team pool (M1: legal + varied; real randbats sets are Phase-2 polish)
+# ---------------------------------------------------------------------------
+
+def _mon(id_, types, hp, atk, dfn, spa, spd, spe, moves, tera):
+    from engine.wrapper import build_pokemon
+    return build_pokemon(id_, types, hp, hp, ability="static", item="",
+                         attack=atk, defense=dfn, special_attack=spa,
+                         special_defense=spd, speed=spe, moves=moves,
+                         weight_kg=50.0, tera=tera)
+
+
+TEAM_POOL = [
+    # OU-ish set A
+    [
+        _mon("ironvaliant", ("fairy", "fighting"), 155, 130, 90, 120, 60, 116,
+             ["closecombat", "moonblast", "knockoff", "swordsdance"], "fairy"),
+        _mon("greattusk", ("ground", "fighting"), 185, 131, 115, 53, 65, 87,
+             ["headlongrush", "closecombat", "knockoff", "rapidspin"], "ground"),
+        _mon("gholdengo", ("steel", "ghost"), 162, 60, 91, 133, 91, 84,
+             ["makeitrain", "shadowball", "recover", "nastyplot"], "steel"),
+        _mon("dragapult", ("dragon", "ghost"), 163, 120, 75, 100, 75, 142,
+             ["shadowball", "dracometeor", "flamethrower", "uturn"], "dragon"),
+        _mon("kingambit", ("dark", "steel"), 175, 135, 120, 60, 85, 50,
+             ["kowtowcleave", "ironhead", "suckerpunch", "swordsdance"], "dark"),
+        _mon("toxapex", ("poison", "water"), 157, 63, 152, 53, 142, 35,
+             ["scald", "toxic", "recover", "haze"], "poison"),
+    ],
+    # set B (balance)
+    [
+        _mon("landorustherian", ("ground", "flying"), 164, 145, 90, 105, 80, 91,
+             ["earthquake", "uturn", "stealthrock", "stoneedge"], "ground"),
+        _mon("heatran", ("fire", "steel"), 167, 90, 106, 130, 106, 77,
+             ["magmastorm", "earthpower", "flashcannon", "taunt"], "fire"),
+        _mon("rotomwash", ("electric", "water"), 157, 65, 107, 105, 107, 86,
+             ["voltswitch", "hydropump", "willowisp", "painsplit"], "electric"),
+        _mon("amoonguss", ("grass", "poison"), 221, 85, 70, 85, 80, 30,
+             ["spore", "gigadrain", "clearsmog", "stunspore"], "grass"),
+        _mon("weavile", ("dark", "ice"), 145, 120, 65, 45, 85, 125,
+             ["tripleaxel", "knockoff", "iceshard", "lowkick"], "dark"),
+        _mon("clefable", ("fairy", "normal"), 172, 70, 73, 95, 90, 60,
+             ["moonblast", "flamethrower", "softboiled", "stealthrock"], "fairy"),
+    ],
+    # set C (offense)
+    [
+        _mon("baxcalibur", ("dragon", "ice"), 195, 145, 92, 70, 86, 87,
+             ["glaiverush", "iceshard", "earthquake", "dragondance"], "dragon"),
+        _mon("chiyu", ("dark", "fire"), 151, 84, 78, 130, 100, 100,
+             ["overheat", "darkpulse", "flamethrower", "willowisp"], "dark"),
+        _mon("garchomp", ("dragon", "ground"), 216, 130, 95, 80, 85, 102,
+             ["earthquake", "outrage", "stealthrock", "firefang"], "dragon"),
+        _mon("sylveon", ("fairy", "typeless"), 172, 65, 65, 110, 130, 60,
+             ["hypervoice", "mysticalfire", "wish", "protect"], "fairy"),
+        _mon("skarmory", ("steel", "flying"), 151, 80, 140, 40, 70, 70,
+             ["bravebird", "whirlwind", "roost", "stealthrock"], "steel"),
+        _mon("slowkinggalar", ("poison", "psychic"), 181, 65, 80, 130, 110, 30,
+             ["sludgebomb", "future sight", "flipturn", "recover"], "poison"),
+    ],
+    # set D (stall-ish)
+    [
+        _mon("tinglu", ("dark", "ground"), 229, 85, 145, 80, 105, 45,
+             ["earthquake", "ruination", "stealthrock", "whirlwind"], "dark"),
+        _mon("garganacl", ("rock", "typeless"), 211, 90, 160, 60, 110, 35,
+             ["bodypress", "saltcure", "recover", "stealthrock"], "rock"),
+        _mon("clodsire", ("poison", "ground"), 241, 65, 100, 55, 110, 30,
+             ["earthquake", "toxic", "recover", "stealthrock"], "poison"),
+        _mon("corviknight", ("steel", "flying"), 212, 120, 135, 60, 105, 67,
+             ["bravebird", "bulkup", "roost", "ironhead"], "steel"),
+        _mon("dondozo", ("water", "typeless"), 242, 100, 115, 55, 75, 45,
+             ["orderup", "wavecrash", "rest", "sleeptalk"], "water"),
+        _mon("dragonite", ("dragon", "flying"), 213, 134, 95, 100, 100, 80,
+             ["outrage", "firepunch", "earthquake", "roost"], "dragon"),
+    ],
+]
+
+
+def sample_team_pair(seed: Optional[int] = None) -> tuple[list, list]:
+    rng = random.Random(seed)
+    p1 = rng.choice(TEAM_POOL)
+    p2 = rng.choice(TEAM_POOL)
+    return p1, p2
+
+
+# ---------------------------------------------------------------------------
+# Headless batch conversion (dict-shaped features)
+# ---------------------------------------------------------------------------
+
+def records_to_batch_dict(
+    records: list[GameRecord],
+    config: PPOConfig,
+    device: Optional[torch.device] = None,
+) -> Optional[RolloutBatch]:
+    """Like rollout.records_to_batch but for dict-shaped features."""
+    all_pids, all_pcont, all_field, all_amask = [], [], [], []
+    all_actions, all_logprobs, all_values = [], [], []
+    all_rewards, all_dones = [], []
+    all_opp_actions, all_opp_tera = [], []
+
+    for rec in records:
+        if not rec.steps:
+            continue
+        for step in rec.steps:
+            f = step.features
+            all_pids.append(f["pokemon_ids"])
+            all_pcont.append(f["pokemon_cont"])
+            all_field.append(f["field"])
+            all_amask.append(f["action_mask"])
+            all_actions.append(step.action)
+            all_logprobs.append(step.log_prob)
+            all_values.append(step.value)
+            all_rewards.append(step.reward)
+            all_dones.append(1.0 if step.done else 0.0)
+            all_opp_actions.append(step.opp_action)
+            all_opp_tera.append(step.opp_tera)
+
+    if not all_actions:
+        return None
+
+    N = len(all_actions)
+    pids = torch.stack(all_pids)
+    pcont = torch.stack(all_pcont)
+    fld = torch.stack(all_field)
+    amask = torch.stack(all_amask)
+    actions = torch.tensor(all_actions, dtype=torch.long)
+    old_log_probs = torch.tensor(all_logprobs)
+    values = torch.tensor(all_values)
+    rewards = torch.tensor(all_rewards)
+    dones = torch.tensor(all_dones)
+    opp_actions = torch.tensor(all_opp_actions, dtype=torch.long)
+    opp_tera = torch.tensor(all_opp_tera, dtype=torch.long)
+
+    all_adv = torch.zeros(N)
+    all_ret = torch.zeros(N)
+    offset = 0
+    for rec in records:
+        L = len(rec.steps)
+        if L == 0:
+            continue
+        adv, ret = compute_gae_local(rewards[offset:offset+L],
+                                     values[offset:offset+L],
+                                     dones[offset:offset+L],
+                                     config.gamma, config.gae_lambda)
+        all_adv[offset:offset+L] = adv
+        all_ret[offset:offset+L] = ret
+        offset += L
+
+    return RolloutBatch(
+        pokemon_ids=pids, pokemon_cont=pcont, field=fld, action_mask=amask,
+        actions=actions, old_log_probs=old_log_probs, returns=all_ret,
+        advantages=all_adv, old_values=values,
+        opp_actions=opp_actions, opp_tera_types=opp_tera,
+    )
+
+
+def compute_gae_local(rewards, values, dones, gamma, gae_lambda):
+    from train.ppo import compute_gae
+    return compute_gae(rewards, values, dones, gamma, gae_lambda)
+
+
+# ---------------------------------------------------------------------------
+# Main training loop
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--games", type=int, default=64,
+                    help="self-play games per epoch")
+    ap.add_argument("--eval-games", type=int, default=24,
+                    help="vs-heuristic eval games per eval_freq epochs")
+    ap.add_argument("--eval-freq", type=int, default=1)
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--minibatch", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--d-model", type=int, default=128)
+    ap.add_argument("--n-layers", type=int, default=2)
+    ap.add_argument("--embed-dim", type=int, default=48)
+    ap.add_argument("--ckpt-dir", default="checkpoints/headless")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--resume-ckpt", default=None,
+                    help="warm-start checkpoint from train/warm_start.py")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--log-file", default=None)
+    args = ap.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(message)s",
+        filename=args.log_file,
+    )
+    console = logging.StreamHandler()
+    console.setLevel(logging.INFO)
+    logging.getLogger("").addHandler(console)
+
+    device = torch.device(args.device)
+    ckpt_dir = Path(args.ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    vocabs = VocabSet.build(gen=9)
+    featurizer = build_featurizer(vocabs)
+
+    model = PolicyValueNetwork(
+        species_vocab_size=len(vocabs.species),
+        move_vocab_size=len(vocabs.moves),
+        ability_vocab_size=len(vocabs.abilities),
+        item_vocab_size=len(vocabs.items),
+        embed_dim=args.embed_dim,
+        pokemon_dim=args.d_model,
+        n_layers=args.n_layers,
+    ).to(device)
+    n_params = model.count_parameters()
+    logger.info(f"model params: {n_params:,}")
+
+    cfg = PPOConfig(
+        lr=args.lr,
+        ppo_epochs=args.ppo_epochs,
+        minibatch_size=args.minibatch,
+    )
+    trainer = PPOTrainer(model, cfg, device)
+
+    # Resume warm-start checkpoint (BC'd heuristic policy) or previous run
+    warm_ckpt = Path(args.resume_ckpt) if args.resume_ckpt else None
+    latest = ckpt_dir / "latest.pt"
+    start_epoch = 0
+    if latest.exists():
+        ck = torch.load(latest, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        start_epoch = ck["epoch"] + 1
+        logger.info(f"resumed from epoch {start_epoch - 1}")
+    elif warm_ckpt is not None and warm_ckpt.exists():
+        ck = torch.load(warm_ckpt, map_location=device, weights_only=False)
+        # warm ckpt keyed by "model"; may have been saved by warm_start.py
+        state = ck.get("model", ck)
+        model.load_state_dict(state)
+        logger.info(f"warm-started from {warm_ckpt} (bc_acc={ck.get('bc_acc', '?')})")
+
+    history = []
+
+    for epoch in range(start_epoch, args.epochs):
+        t0 = time.time()
+        model.eval()
+        p1 = nn_policy(model, featurizer, device, temperature=args.temperature)
+        p2 = nn_policy(model, featurizer, device, temperature=args.temperature)
+
+        records: list[GameRecord] = []
+        for g in range(args.games):
+            seed = args.seed * 100000 + epoch * 1000 + g
+            team1, team2 = sample_team_pair(seed)
+            state = build_state(team1, team2)
+            rec = play_game(state, p1, p2, collect_from_p1=True,
+                            tag=f"e{epoch}g{g}", max_turns=200, record_steps=True)
+            records.append(rec)
+
+        batch = records_to_batch_dict(records, cfg)
+        sp_wins = sum(1 for r in records if r.won)
+        ep = {
+            "epoch": epoch,
+            "selfplay_wins": sp_wins,
+            "selfplay_games": len(records),
+            "selfplay_win_rate": sp_wins / max(len(records), 1),
+            "avg_turns": sum(r.n_turns for r in records) / max(len(records), 1),
+            "steps": sum(len(r.steps) for r in records),
+        }
+
+        if batch is not None:
+            model.train()
+            metrics = trainer.train_on_batch(batch)
+            ep.update({k: v for k, v in metrics.items() if isinstance(v, (int, float))})
+
+        # vs-heuristic eval (headless, honest M1 ruler: same algorithm + chart)
+        if (epoch + 1) % args.eval_freq == 0:
+            model.eval()
+            pnn = nn_policy(model, featurizer, device, temperature=0.3)
+            pheur = heuristic_policy()
+            wins = 0
+            for g in range(args.eval_games):
+                seed = args.seed * 100000 + epoch * 1000 + 99999 + g
+                team1, team2 = sample_team_pair(seed)
+                state = build_state(team1, team2)
+                rec = play_game(state, pnn, pheur, collect_from_p1=True,
+                                tag=f"ev{g}", max_turns=200, record_steps=False)
+                wins += 1 if rec.won else 0
+            ep["heur_wins"] = wins
+            ep["heur_games"] = args.eval_games
+            ep["heur_win_rate"] = wins / args.eval_games
+            logger.info(
+                f"epoch {epoch}: sp_winrate={ep['selfplay_win_rate']:.2f} "
+                f"steps={ep['steps']} turns={ep['avg_turns']:.0f} "
+                f"vs_heuristic={wins}/{args.eval_games} ({100*wins/args.eval_games:.0f}%) "
+                f"elapsed={time.time()-t0:.0f}s")
+        else:
+            logger.info(
+                f"epoch {epoch}: sp_winrate={ep['selfplay_win_rate']:.2f} "
+                f"steps={ep['steps']} turns={ep['avg_turns']:.0f} "
+                f"elapsed={time.time()-t0:.0f}s")
+
+        history.append(ep)
+        torch.save({
+            "model": model.state_dict(),
+            "epoch": epoch,
+            "config": args.__dict__,
+            "history": history,
+        }, latest)
+        if (epoch + 1) % 5 == 0:
+            torch.save({"model": model.state_dict(), "epoch": epoch},
+                       ckpt_dir / f"epoch_{epoch:04d}.pt")
+
+        with open(ckpt_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=1)
+
+    logger.info("TRAINING COMPLETE")
+
+
+if __name__ == "__main__":
+    main()
