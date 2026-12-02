@@ -222,6 +222,9 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--resume-ckpt", default=None,
                     help="warm-start checkpoint from train/warm_start.py")
+    ap.add_argument("--heur-opp-frac", type=float, default=0.4,
+                    help="fraction of self-play games that train against the "
+                         "heuristic instead of a mirror (best-response to M1)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-file", default=None)
     args = ap.parse_args()
@@ -279,6 +282,8 @@ def main():
 
     history = []
 
+    heur = heuristic_policy()
+
     for epoch in range(start_epoch, args.epochs):
         t0 = time.time()
         model.eval()
@@ -290,7 +295,13 @@ def main():
             seed = args.seed * 100000 + epoch * 1000 + g
             team1, team2 = sample_team_pair(seed)
             state = build_state(team1, team2)
-            rec = play_game(state, p1, p2, collect_from_p1=True,
+            # League: with --heur-opp-frac probability, train against the
+            # heuristic (best-response to the M1 opponent) instead of a mirror.
+            # Skills lesson: beating a fixed bot = train a best-response
+            # exploiter, not just self-play.
+            use_heur = (random.random() < args.heur_opp_frac)
+            p2_opp = heur if use_heur else p2
+            rec = play_game(state, p1, p2_opp, collect_from_p1=True,
                             tag=f"e{epoch}g{g}", max_turns=200, record_steps=True)
             records.append(rec)
 
