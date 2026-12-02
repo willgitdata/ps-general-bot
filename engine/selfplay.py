@@ -277,11 +277,10 @@ class GameRecord:
 
 
 def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float = 0.0):
-    """Build an NN policy closure: (state, side) -> (move_string, StepRecord)."""
+    """Build an NN policy closure: (state, side, turn) -> (move_string, StepRecord)."""
     import math
 
-    def _policy(state, side):
-        turn = 0  # featurizer doesn't need exact turn for tensors (coarse field)
+    def _policy(state, side, turn=0):
         feat = featurizer.featurize(state, side, turn=turn)
         with torch.no_grad():
             pids = feat["pokemon_ids"].unsqueeze(0).to(device)
@@ -305,7 +304,7 @@ def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float 
 
 def heuristic_policy():
     """Build a heuristic policy closure (opponent/eval; no training data)."""
-    def _policy(state, side):
+    def _policy(state, side, turn=0):
         move = heuristic_action(state, side)
         return move, None
     return _policy
@@ -313,7 +312,7 @@ def heuristic_policy():
 
 def forced_policy():
     """Fallback when side must switch (active fainted) — mechanical, no data."""
-    def _policy(state, side):
+    def _policy(state, side, turn=0):
         move = force_switch_move(state, side)
         return move, None
     return _policy
@@ -367,11 +366,11 @@ def play_game(
         if s1a.hp <= 0:
             m1, s1rec = force_switch_move(state, 1), None
         else:
-            m1, s1rec = p1_policy(state, 1)
+            m1, s1rec = p1_policy(state, 1, turn)
         if s2a.hp <= 0:
             m2, s2rec = force_switch_move(state, 2), None
         else:
-            m2, s2rec = p2_policy(state, 2)
+            m2, s2rec = p2_policy(state, 2, turn)
 
         if not m1 or not m2:
             break  # degenerate; draw
