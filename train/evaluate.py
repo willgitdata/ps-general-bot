@@ -231,9 +231,13 @@ class TransformerPlayer(Player):
         logits = logits.masked_fill(action_mask[0] == 0, float("-inf"))
         logits = logits.float()
 
+        # At least one legal action is finite; subtract the true max (NOT
+        # clamp_min(0), which breaks when legal logits are negative) for
+        # numerically-stable softmax.
+        logits = logits - logits.max()
+
         # Apply temperature
         if self.temperature > 0:
-            logits = logits - logits.max().clamp_min(0.0)
             probs = torch.softmax(logits / max(self.temperature, 1e-6), dim=-1)
             probs = probs.clamp_min(1e-8)
             probs = probs / probs.sum()
