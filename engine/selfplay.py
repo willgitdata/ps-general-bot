@@ -287,9 +287,18 @@ def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float 
             pcont = feat["pokemon_cont"].unsqueeze(0).to(device)
             fld = feat["field"].unsqueeze(0).to(device)
             amask = feat["action_mask"].unsqueeze(0).to(device)
-            action, log_prob, entropy, value, out = model.get_action_and_value(
-                pids, pcont, fld, amask
-            )
+            out = model.forward(pids, pcont, fld, amask)
+            logits = out.policy_logits
+            if temperature is not None and temperature > 0:
+                logits = logits / max(temperature, 1e-3)
+                dist = torch.distributions.Categorical(logits=logits)
+                action = dist.sample()
+                log_prob = dist.log_prob(action)
+            else:
+                action = logits.argmax(dim=-1)
+                # greedy: log_prob undefined for PPO reuse but fine for eval
+                log_prob = torch.zeros_like(action, dtype=torch.float32)
+            value = out.value.squeeze(-1)
         a = int(action.item())
         move_str = featurizer.action_to_move_string(state, side, a)
         step = StepRecord(
