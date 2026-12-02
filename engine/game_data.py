@@ -109,6 +109,28 @@ def build_type_chart() -> dict[str, dict[str, float]]:
     return GenData.from_gen(9).type_chart
 
 
+# --- species -> type tuple lookup (for building engine teams from cache) ---
+_SPECIES_TYPES: dict[str, tuple[str, str]] | None = None
+
+
+def load_species_types() -> dict[str, tuple[str, str]]:
+    """Species id -> (type1, type2), from Showdown's pokedex.js."""
+    global _SPECIES_TYPES
+    if _SPECIES_TYPES is not None:
+        return _SPECIES_TYPES
+    out: dict[str, tuple[str, str]] = {}
+    text = (REPO / "pokemon-showdown" / "dist" / "data" / "pokedex.js").read_text()
+    for mm in re.finditer(r"([a-z0-9]+):\s*\{[^{}]*?types:\s*\[([^\]]*)\]", text):
+        spec = mm.group(1)
+        types = [t.strip().strip('"') for t in mm.group(2).split(",") if t.strip()]
+        if not types:
+            continue
+        t = tuple(types[:2])
+        out[spec] = ("typeless",) + t if len(t) < 2 else t
+    _SPECIES_TYPES = out
+    return out
+
+
 def load_move_attrs() -> dict[str, dict]:
     if CACHE.exists():
         return json.loads(CACHE.read_text())

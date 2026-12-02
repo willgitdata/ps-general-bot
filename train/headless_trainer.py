@@ -117,10 +117,17 @@ TEAM_POOL = [
 
 
 def sample_team_pair(seed: Optional[int] = None) -> tuple[list, list]:
-    rng = random.Random(seed)
-    p1 = rng.choice(TEAM_POOL)
-    p2 = rng.choice(TEAM_POOL)
-    return p1, p2
+    """Draw real, legal Gen-9 randbats teams from the harvested cache.
+
+    REPLACED the 4-team hand-built pool (TEAM_POOL kept only as legacy below):
+    the pool's team-draw imbalance confounded every "win vs heuristic" number
+    (measured ~17pt fake side-bias that collapses to balanced on same-team
+    mirrors). engine.teams samples 600 real teams, mirror-balanced. warm_start,
+    headless_eval, and this trainer all import this function, so one change
+    routes all three to the real metagame.
+    """
+    from engine.teams import sample_team_pair as _engine_sample
+    return _engine_sample(seed)
 
 
 # ---------------------------------------------------------------------------
