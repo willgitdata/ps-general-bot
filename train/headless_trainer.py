@@ -39,6 +39,114 @@ from train.ppo import PPOConfig, PPOTrainer, RolloutBatch
 
 logger = logging.getLogger(__name__)
 
+import multiprocessing as mp
+
+
+# ---------------------------------------------------------------------------
+# Parallel game-collection workers (multiprocessing; fork on Linux)
+# ---------------------------------------------------------------------------
+
+_W_INIT = {}
+
+
+def _worker_init(resume_ckpt, device, d_model, n_layers, embed_dim):
+    """Per-worker: build featurizer, load model, build nn policy. The heavy
+    objects (model + featurizer) are constructed once per worker process."""
+    from engine.state_bridge import build_featurizer
+    from model.vocab import VocabSet
+    vocabs = VocabSet.build(gen=9)
+    featurizer = build_featurizer(vocabs)
+    model = PolicyValueNetwork(
+        species_vocab_size=len(vocabs.species),
+        move_vocab_size=len(vocabs.moves),
+        ability_vocab_size=len(vocabs.abilities),
+        item_vocab_size=len(vocabs.items),
+        embed_dim=embed_dim, pokemon_dim=d_model, n_layers=n_layers,
+    ).to(device)
+    if resume_ckpt and Path(resume_ckpt).exists():
+        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ck.get("model", ck))
+    model.eval()
+    _W_INIT["model"] = model
+    _W_INIT["featurizer"] = featurizer
+    _W_INIT["device"] = device
+
+
+def _collect_slice(args_dict, step_games, worker_seed):
+    """Play `step_games` games from a given range; return list[GameRecord]."""
+    from engine.teams import sample_team_pair
+    from engine.wrapper import build_state
+    from engine.selfplay import heuristic_policy
+    model = _W_INIT["model"]
+    featurizer = _W_INIT["featurizer"]
+    device = _W_INIT["device"]
+    heur = heuristic_policy()
+    p1 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"])
+    p2 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"])
+    heur_opp_frac = args_dict["heur_opp_frac"]
+    records: list[GameRecord] = []
+    for g in range(step_games):
+        seed = worker_seed + g
+        team1, team2 = sample_team_pair(seed)
+        state = build_state(team1, team2)
+        use_heur = (random.random() < heur_opp_frac)
+        p2_opp = heur if use_heur else p2
+        rec = play_game(state, p1, p2_opp, collect_from_p1=True,
+                        tag=f"w{worker_seed + g}", max_turns=200, record_steps=True)
+        records.append(rec)
+    return records
+
+
+def _eval_slice(seed_start, n):
+    """Play n NN(temp=0.3)-vs-heuristic games from seed_start; return (wins, n)."""
+    from engine.teams import sample_team_pair
+    from engine.wrapper import build_state
+    from engine.selfplay import heuristic_policy
+    model = _W_INIT["model"]
+    featurizer = _W_INIT["featurizer"]
+    device = _W_INIT["device"]
+    pnn = nn_policy(model, featurizer, device, temperature=0.3)
+    pheur = heuristic_policy()
+    wins = 0
+    for g in range(n):
+        team1, team2 = sample_team_pair(seed_start + g)
+        state = build_state(team1, team2)
+        rec = play_game(state, pnn, pheur, collect_from_p1=True,
+                        tag=f"ev{seed_start + g}", max_turns=200,
+                        record_steps=False)
+        wins += 1 if rec.won else 0
+    return wins, n
+
+
+def _collect_parallel(games, args, epoch, model_ckpt_path, device):
+    """Collect `games` self-play games across args.workers worker processes."""
+    args_dict = {"temperature": args.temperature,
+                 "heur_opp_frac": args.heur_opp_frac}
+    base = args.seed * 100000 + epoch * 1000
+    if args.workers <= 1:
+        # serial fallback: collect inside the main process (requires the
+        # caller to have set _W_INIT via _worker_init, or monkeypatch below)
+        return _collect_slice(args_dict, games, base)
+    ctx = mp.get_context("fork")
+    chunk = max(1, games // args.workers)
+    slices = []
+    remaining = games
+    for w in range(args.workers):
+        n = min(chunk, remaining)
+        if n <= 0:
+            break
+        slices.append((n, base + w * chunk))
+        remaining -= n
+    with ctx.Pool(args.workers, initializer=_worker_init,
+                  initargs=(model_ckpt_path, device, args.d_model, args.n_layers,
+                            args.embed_dim)) as pool:
+        results = pool.starmap(_collect_slice,
+                               [(args_dict, n, st) for n, st in slices])
+    records: list[GameRecord] = []
+    for rs in results:
+        records.extend(rs)
+    return records
+
 
 # ---------------------------------------------------------------------------
 # Team pool (M1: legal + varied; real randbats sets are Phase-2 polish)
@@ -239,6 +347,9 @@ def main():
                     help="aux BC loss coef on warm-start data kept in the "
                          "online batch (demo replay throughout RL)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=1,
+                    help="parallel game-collection workers (multiprocessing); "
+                         "each worker loads its own model copy and plays a slice")
     ap.add_argument("--log-file", default=None)
     args = ap.parse_args()
 
@@ -353,20 +464,26 @@ def main():
         p1 = nn_policy(model, featurizer, device, temperature=args.temperature)
         p2 = nn_policy(model, featurizer, device, temperature=args.temperature)
 
-        records: list[GameRecord] = []
-        for g in range(args.games):
-            seed = args.seed * 100000 + epoch * 1000 + g
-            team1, team2 = sample_team_pair(seed)
-            state = build_state(team1, team2)
-            # League: with --heur-opp-frac probability, train against the
-            # heuristic (best-response to the M1 opponent) instead of a mirror.
-            # Skills lesson: beating a fixed bot = train a best-response
-            # exploiter, not just self-play.
-            use_heur = (random.random() < args.heur_opp_frac)
-            p2_opp = heur if use_heur else p2
-            rec = play_game(state, p1, p2_opp, collect_from_p1=True,
-                            tag=f"e{epoch}g{g}", max_turns=200, record_steps=True)
-            records.append(rec)
+        # Parallel collection: workers load the current model from a temp file
+        # (fork context inherits code; weights synced per-epoch via disk).
+        if args.workers > 1:
+            cur_path = ckpt_dir / "collect_model.pt"
+            cur_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"model": model.state_dict()}, cur_path)
+            records = _collect_parallel(args.games, args, epoch, str(cur_path),
+                                        device)
+        else:
+            records: list[GameRecord] = []
+            for g in range(args.games):
+                seed = args.seed * 100000 + epoch * 1000 + g
+                team1, team2 = sample_team_pair(seed)
+                state = build_state(team1, team2)
+                use_heur = (random.random() < args.heur_opp_frac)
+                p2_opp = heur if use_heur else p2
+                rec = play_game(state, p1, p2_opp, collect_from_p1=True,
+                                tag=f"e{epoch}g{g}", max_turns=200,
+                                record_steps=True)
+                records.append(rec)
 
         batch = records_to_batch_dict(records, cfg)
         sp_wins = sum(1 for r in records if r.won)
@@ -391,20 +508,42 @@ def main():
             pnn = nn_policy(model, featurizer, device, temperature=0.3)
             pheur = heuristic_policy()
             wins = 0
-            for g in range(args.eval_games):
-                seed = args.seed * 100000 + epoch * 1000 + 99999 + g
-                team1, team2 = sample_team_pair(seed)
-                state = build_state(team1, team2)
-                rec = play_game(state, pnn, pheur, collect_from_p1=True,
-                                tag=f"ev{g}", max_turns=200, record_steps=False)
-                wins += 1 if rec.won else 0
+            if args.workers > 1:
+                ev_slices = []
+                base = args.seed * 100000 + epoch * 1000 + 99999
+                chunk = max(1, args.eval_games // args.workers)
+                remaining = args.eval_games
+                w = 0
+                while remaining > 0:
+                    n = min(chunk, remaining)
+                    ev_slices.append((base + w * chunk, n))
+                    remaining -= n
+                    w += 1
+                ctx = mp.get_context("fork")
+                with ctx.Pool(min(args.workers, len(ev_slices)),
+                              initializer=_worker_init,
+                              initargs=(str(cur_path), device, args.d_model,
+                                        args.n_layers, args.embed_dim)) as pool:
+                    results = pool.starmap(_eval_slice, ev_slices)
+                wins = sum(r[0] for r in results)
+                eval_games_run = sum(r[1] for r in results)
+            else:
+                eval_games_run = 0
+                for g in range(args.eval_games):
+                    seed = args.seed * 100000 + epoch * 1000 + 99999 + g
+                    team1, team2 = sample_team_pair(seed)
+                    state = build_state(team1, team2)
+                    rec = play_game(state, pnn, pheur, collect_from_p1=True,
+                                    tag=f"ev{g}", max_turns=200, record_steps=False)
+                    wins += 1 if rec.won else 0
+                    eval_games_run += 1
             ep["heur_wins"] = wins
-            ep["heur_games"] = args.eval_games
-            ep["heur_win_rate"] = wins / args.eval_games
+            ep["heur_games"] = eval_games_run
+            ep["heur_win_rate"] = wins / eval_games_run
             logger.info(
                 f"epoch {epoch}: sp_winrate={ep['selfplay_win_rate']:.2f} "
                 f"steps={ep['steps']} turns={ep['avg_turns']:.0f} "
-                f"vs_heuristic={wins}/{args.eval_games} ({100*wins/args.eval_games:.0f}%) "
+                f"vs_heuristic={wins}/{eval_games_run} ({100*wins/eval_games_run:.0f}%) "
                 f"elapsed={time.time()-t0:.0f}s")
         else:
             logger.info(
