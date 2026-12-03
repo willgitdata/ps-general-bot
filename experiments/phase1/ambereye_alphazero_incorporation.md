@@ -71,7 +71,7 @@ reaching world-class level. Same compute philosophy as our CPU-parallel plan.
   PPO with both coefs at 0.05 → 500+500 eval vs the no-practice baseline
   55.5%. **Verdict pending.**
 
-### Discovered: engine ships Foul Play's MCTS
+## Discovery result: engine ships Foul Play's MCTS
 - `poke_engine.monte_carlo_tree_search(state, duration_ms, iterations,
   threads)` works headless on our states: **~269k visits/s/core**.
 - Returns per-side `MctsSideResult(move_choice, visits)`; visit counts are
@@ -80,7 +80,14 @@ reaching world-class level. Same compute philosophy as our CPU-parallel plan.
   forced switch — must fall back to heuristic that turn); `switch <name>`
   gloss must be normalized to bare id; sampling proportional to visits is the
   training-mode policy, argmax is eval-mode.
-- Probe running: MCTS(500ms, argmax) vs heuristic (30+30 games).
+- **Measured (30+30 games): MCTS(500ms, argmax) vs heuristic ≈ 56% avg**
+  (53% as p1, 60% as p2; HEUR-vs-HEUR calibrates ~40-50% on this protocol).
+  Verdict: search-alone at 500ms is real but NOT a blowout — consistent with
+  AmberEye/Jaxcalibur that search compounds a *strong* base policy rather than
+  replacing it. So search belongs AFTER the net is past parity: (a) net wins
+  search-distilled via visit-count targets once search > heuristic as a
+  teacher, (b) test-time MCTS as the final bot's inference mode adds the
+  Jaxcalibur ~100-150 Elo on top of a good net.
 
 ## Next lever (in order)
 
