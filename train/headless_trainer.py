@@ -79,7 +79,12 @@ def _worker_init(resume_ckpt, device, d_model, n_layers, embed_dim):
 
 
 def _collect_slice(args_dict, step_games, worker_seed):
-    """Play `step_games` games from a given range; return list[GameRecord]."""
+    """Play `step_games` games from a given range; return list[GameRecord].
+
+    Feature tensors are converted to numpy before returning: torch's shared-
+    memory FD-passing (`rebuild_storage_fd`) fails under spawn with
+    'received 0 items of ancdata'; numpy pickles by copy and works everywhere.
+    """
     from engine.teams import sample_team_pair
     from engine.wrapper import build_state
     from engine.selfplay import heuristic_policy
@@ -99,6 +104,8 @@ def _collect_slice(args_dict, step_games, worker_seed):
         p2_opp = heur if use_heur else p2
         rec = play_game(state, p1, p2_opp, collect_from_p1=True,
                         tag=f"w{worker_seed + g}", max_turns=200, record_steps=True)
+        for step in rec.steps:
+            step.features = {k: v.numpy() for k, v in step.features.items()}
         records.append(rec)
     return records
 
@@ -264,10 +271,12 @@ def records_to_batch_dict(
             continue
         for step in rec.steps:
             f = step.features
-            all_pids.append(f["pokemon_ids"])
-            all_pcont.append(f["pokemon_cont"])
-            all_field.append(f["field"])
-            all_amask.append(f["action_mask"])
+            # features may arrive as numpy (multiprocess workers) or torch
+            # (serial path); normalize once here.
+            all_pids.append(torch.as_tensor(f["pokemon_ids"]))
+            all_pcont.append(torch.as_tensor(f["pokemon_cont"]))
+            all_field.append(torch.as_tensor(f["field"]))
+            all_amask.append(torch.as_tensor(f["action_mask"]))
             all_actions.append(step.action)
             all_logprobs.append(step.log_prob)
             all_values.append(step.value)
