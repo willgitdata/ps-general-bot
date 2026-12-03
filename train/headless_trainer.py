@@ -258,6 +258,27 @@ def main():
     vocabs = VocabSet.build(gen=9)
     featurizer = build_featurizer(vocabs)
 
+    # Infer model architecture from the resume checkpoint so flags can't drift
+    # from the warm-start config (defaults here are 2 layers; warm ckpts are 3).
+    resume_path = Path(args.resume_ckpt) if args.resume_ckpt else None
+    if resume_path is not None and resume_path.exists() and not (ckpt_dir / "latest.pt").exists():
+        _rck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        _sd = _rck.get("model", _rck)
+        if isinstance(_sd, dict):
+            import re as _re
+            _layer_ids = sorted({int(_re.match(
+                r"transformer\.layers\.(\d+)\.self_attn\.in_proj_weight", k).group(1))
+                for k in _sd if _re.match(
+                r"transformer\.layers\.(\d+)\.self_attn\.in_proj_weight", k)})
+            if _layer_ids:
+                args.n_layers = _layer_ids[-1] + 1
+            if "transformer.layers.0.self_attn.in_proj_weight" in _sd:
+                args.embed_dim = _sd["embedding.embed.weight"].shape[1] \
+                    if "embedding.embed.weight" in _sd else args.embed_dim
+                args.d_model = _sd["transformer.layers.0.self_attn.in_proj_weight"].shape[0] // 3
+            logger.info(f"resume arch inferred: d_model={args.d_model} n_layers={args.n_layers} "
+                        f"embed_dim={args.embed_dim}")
+
     model = PolicyValueNetwork(
         species_vocab_size=len(vocabs.species),
         move_vocab_size=len(vocabs.moves),
