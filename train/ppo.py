@@ -62,6 +62,66 @@ class RolloutBatch:
     opp_actions: torch.Tensor      # (N,) int — opponent's chosen action
     opp_tera_types: torch.Tensor   # (N,) int — opponent's tera type
 
+    # Temporal-net (v2) fields — None for stateless v1 batches.
+    turn_embs: Optional[torch.Tensor] = None    # (N, temp_dim) per-step encodings
+    hist_indices: Optional[torch.Tensor] = None # (N, K) — row i is the K-step
+                                                # history ending before i; -1 = pad
+    prev_actions: Optional[torch.Tensor] = None # (N,) action of PREVIOUS turn; NUM_ACTIONS = none
+    prev_rewards: Optional[torch.Tensor] = None # (N,) 0/1 win class of PREVIOUS turn
+
+
+def build_history_indices(records: list, context_len: int, n_steps_so_far: int = 0) -> torch.Tensor:
+    """(N, K) index matrix for temporal batches. Row i: the K turn-embs that
+    PRECEDE step i (same game), oldest left; -1 = pad (zeros embedding).
+
+    Steps are visited in game order (records in order, steps in order), so the
+    previous K turns of step i are simply steps i-K..i-1, clamped to the
+    current game's start.
+    """
+    import numpy as np
+    idx = []
+    for rec in records:
+        L = len(rec.steps)
+        if L == 0:
+            continue
+        # game_start_in_flat = the index of this game's first step
+        for i in range(L):
+            row = np.full(context_len, -1, dtype=np.int64)
+            lo = max(i - context_len, 0)          # clamp to game start
+            # rows: positions (i - context_len) .. (i - 1) -> flat idx lo..i-1
+            src = n_steps_so_far + lo              # first flat index of this window
+            for k in range(i - lo):
+                row[context_len - 1 - k] = n_steps_so_far + (i - 1 - k)
+            idx.append(row)
+        n_steps_so_far += L
+    return torch.tensor(np.stack(idx), dtype=torch.long) if idx else torch.zeros(0, context_len, dtype=torch.long)
+
+
+def gather_history(embs: torch.Tensor, hist_indices: torch.Tensor,
+                   device) -> tuple[torch.Tensor, torch.Tensor]:
+    """embs: (N, D) flat. hist_indices: (B, K). Returns (history_embs (B,K,D),
+    history_mask (B,K) bool — True where real). -1 rows -> zero embedding + False."""
+    B, K = hist_indices.shape
+    flat = hist_indices.reshape(-1).to(device)
+    valid = flat >= 0
+    safe = flat.clamp(min=0)
+    gathered = embs[safe].to(device)              # (B*K, D)
+    gathered = gathered.masked_fill(~valid.unsqueeze(-1), 0.0)
+    history_embs = gathered.view(B, K, -1)
+    history_mask = valid.view(B, K)
+    return history_embs, history_mask
+
+
+def build_history_indices_v2(records, context_len):
+    """Rebuilds per-sample histories that include the CURRENT turn too.
+
+    NOTE: for the PPO batch we only need history up to (not including) the
+    current step; the current embedding is fed separately (cur_emb). This
+    helper is kept for warm_start (BC) where we need the window INCLUDING the
+    current turn (the turn embedding is the current step's own).
+    """
+    return build_history_indices(records, context_len)
+
 
 def compute_gae(
     rewards: torch.Tensor,     # (T,) per game
@@ -185,6 +245,12 @@ class PPOTrainer:
         old_values = batch.old_values.to(self.device)
         opp_actions = batch.opp_actions.to(self.device)
         opp_tera = batch.opp_tera_types.to(self.device)
+        temporal = batch.turn_embs is not None
+        if temporal:
+            turn_embs = batch.turn_embs.to(self.device)
+            hist_idx = batch.hist_indices.to(self.device)
+            prev_acts = batch.prev_actions.to(self.device)
+            prev_rews = batch.prev_rewards.to(self.device)
 
         # Normalise advantages
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -214,11 +280,21 @@ class PPOTrainer:
                 end = min(start + cfg.minibatch_size, N)
                 mb_idx = perm[start:end]
 
-                _, new_log_prob, entropy, new_value, net_out = \
-                    self.model.get_action_and_value(
-                        pids[mb_idx], pcont[mb_idx], field[mb_idx],
-                        amask[mb_idx], actions[mb_idx],
-                    )
+                if temporal:
+                    hist_embs, hist_mask = gather_history(turn_embs, hist_idx[mb_idx], self.device)
+                    _, new_log_prob, entropy, new_value, net_out = \
+                        self.model.get_action_and_value(
+                            pids[mb_idx], pcont[mb_idx], field[mb_idx],
+                            amask[mb_idx], action=actions[mb_idx],
+                            history_embs=hist_embs, history_mask=hist_mask,
+                            prev_action=prev_acts[mb_idx], prev_reward=prev_rews[mb_idx],
+                        )
+                else:
+                    _, new_log_prob, entropy, new_value, net_out = \
+                        self.model.get_action_and_value(
+                            pids[mb_idx], pcont[mb_idx], field[mb_idx],
+                            amask[mb_idx], actions[mb_idx],
+                        )
 
                 # --- Policy loss (clipped) ---
                 ratio = torch.exp(new_log_prob - old_log_probs[mb_idx])
@@ -250,9 +326,17 @@ class PPOTrainer:
                 kl_ref = torch.tensor(0.0, device=self.device)
                 if self.ref_model is not None and cfg.kl_ref_coef > 0:
                     with torch.no_grad():
-                        ref_out = self.ref_model.forward(
-                            pids[mb_idx], pcont[mb_idx], field[mb_idx], amask[mb_idx]
-                        )
+                        if temporal and hasattr(self.ref_model, "temp_dim"):
+                            ref_out = self.ref_model.forward(
+                                pids[mb_idx], pcont[mb_idx], field[mb_idx],
+                                amask[mb_idx],
+                                history_embs=hist_embs, history_mask=hist_mask,
+                                prev_action=prev_acts[mb_idx], prev_reward=prev_rews[mb_idx],
+                            )
+                        else:
+                            ref_out = self.ref_model.forward(
+                                pids[mb_idx], pcont[mb_idx], field[mb_idx], amask[mb_idx]
+                            )
                     kl_ref = kl_to_ref(
                         net_out.policy_logits, ref_out.policy_logits, amask[mb_idx]
                     )
@@ -267,7 +351,45 @@ class PPOTrainer:
                     bc_fld = bc_dataset["field"][bc_perm].to(self.device)
                     bc_amask = bc_dataset["amask"][bc_perm].to(self.device)
                     bc_act = bc_dataset["acts"][bc_perm].to(self.device)
-                    bc_out = self.model.forward(bc_pids, bc_pcont, bc_fld, bc_amask)
+                    if temporal and "hist_idx" in bc_dataset and bc_dataset["hist_idx"] is not None:
+                        # Temporal BC-replay: gather raw-feature history windows.
+                        hi = bc_dataset["hist_idx"][bc_perm].to(self.device)
+                        valid = hi >= 0
+                        safe = hi.clamp(min=0)
+                        hp_ids = bc_dataset["pids"][safe].to(self.device)
+                        hp_cont = bc_dataset["pcont"][safe].to(self.device)
+                        hp_fld = bc_dataset["field"][safe].to(self.device)
+                        K = bc_dataset.get("context_len", 48)
+                        v = valid.to(self.device).unsqueeze(-1)
+                        hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
+                        hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
+                        hp_fld = hp_fld * v
+                        B = bsz
+                        all_ids = torch.cat(
+                            [hp_ids.reshape(B * K, 2, 6, 7), bc_pids], dim=0)
+                        all_cont = torch.cat(
+                            [hp_cont.reshape(B * K, 2, 6, -1), bc_pcont], dim=0)
+                        all_fld = torch.cat(
+                            [hp_fld.reshape(B * K, -1), bc_fld], dim=0)
+                        all_emb = self.model.encode_turn(all_ids, all_cont, all_fld)
+                        hist_emb = all_emb[:B * K].reshape(B, K, -1)
+                        cur_emb = all_emb[B * K:]
+                        hpa = bc_dataset["prev_acts"][safe].to(self.device)
+                        hpa = torch.where(valid.to(self.device), hpa,
+                                          torch.full_like(hpa, NUM_ACTIONS))
+                        hpr = bc_dataset["prev_rews"][safe].to(self.device)
+                        hpr = torch.where(valid.to(self.device), hpr,
+                                          torch.zeros_like(hpr))
+                        bc_pa = bc_dataset["prev_acts"][bc_perm].to(self.device)
+                        bc_pr = bc_dataset["prev_rews"][bc_perm].to(self.device)
+                        bc_out = self.model.forward(
+                            bc_pids, bc_pcont, bc_fld, bc_amask,
+                            history_embs=hist_emb, history_mask=valid.to(self.device),
+                            prev_action=bc_pa, prev_reward=bc_pr, cur_emb=cur_emb,
+                            hist_prev_actions=hpa, hist_prev_rewards=hpr,
+                        )
+                    else:
+                        bc_out = self.model.forward(bc_pids, bc_pcont, bc_fld, bc_amask)
                     # Masked CE over legal actions only
                     bc_masked = bc_out.policy_logits.masked_fill(bc_amask == 0, -1e9)
                     bc_loss = F.cross_entropy(bc_masked, bc_act)

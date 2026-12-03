@@ -44,21 +44,39 @@ def main():
             cfgd["d_model"] = _sd["transformer.layers.0.self_attn.in_proj_weight"].shape[0] // 3
             cfgd["embed_dim"] = ck["model"]["embedding.embed.weight"].shape[1] \
                 if "embedding.embed.weight" in ck["model"] else 48
-    model = PolicyValueNetwork(
-        species_vocab_size=len(vocabs.species),
-        move_vocab_size=len(vocabs.moves),
-        ability_vocab_size=len(vocabs.abilities),
-        item_vocab_size=len(vocabs.items),
-        embed_dim=cfgd.get("embed_dim", 48),
-        pokemon_dim=cfgd.get("d_model", 128),
-        n_layers=cfgd.get("n_layers", 3),
-    ).to(device)
+    if cfgd.get("temporal"):
+        from model.network import TemporalPolicyValueNetwork
+        model = TemporalPolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=cfgd.get("embed_dim", 48),
+            pokemon_dim=cfgd.get("d_model", 192),
+            n_layers=cfgd.get("n_layers", 4),
+            temp_dim=cfgd.get("temp_dim", 320),
+            temp_layers=cfgd.get("temp_layers", 6),
+            context_len=cfgd.get("context_len", 48),
+            twohot_value_bins=cfgd.get("twohot_bins", 0),
+        ).to(device)
+    else:
+        model = PolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=cfgd.get("embed_dim", 48),
+            pokemon_dim=cfgd.get("d_model", 128),
+            n_layers=cfgd.get("n_layers", 3),
+        ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
     n_params = model.count_parameters()
     print(f"loaded {args.ckpt}: {n_params:,} params, BC acc {ck.get('bc_acc', '?')}")
 
-    pnn = nn_policy(model, featurizer, device, temperature=args.temperature)
+    pnn = nn_policy(model, featurizer, device, temperature=args.temperature,
+                    temporal=bool(cfgd.get("temporal")),
+                    context_len=cfgd.get("context_len", 48))
     pheur = heuristic_policy()
 
     for label, p1, p2 in [

@@ -55,20 +55,34 @@ import multiprocessing as mp
 _W_INIT = {}
 
 
-def _worker_init(resume_ckpt, device, d_model, n_layers, embed_dim):
+def _worker_init(resume_ckpt, device, d_model, n_layers, embed_dim,
+                 temporal=False, temp_dim=320, temp_layers=6, context_len=48,
+                 twohot_bins=0):
     """Per-worker: build featurizer, load model, build nn policy. The heavy
     objects (model + featurizer) are constructed once per worker process."""
     from engine.state_bridge import build_featurizer
     from model.vocab import VocabSet
     vocabs = VocabSet.build(gen=9)
     featurizer = build_featurizer(vocabs)
-    model = PolicyValueNetwork(
-        species_vocab_size=len(vocabs.species),
-        move_vocab_size=len(vocabs.moves),
-        ability_vocab_size=len(vocabs.abilities),
-        item_vocab_size=len(vocabs.items),
-        embed_dim=embed_dim, pokemon_dim=d_model, n_layers=n_layers,
-    ).to(device)
+    if temporal:
+        from model.network import TemporalPolicyValueNetwork
+        model = TemporalPolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=embed_dim, pokemon_dim=d_model, n_layers=n_layers,
+            temp_dim=temp_dim, temp_layers=temp_layers, context_len=context_len,
+            twohot_value_bins=twohot_bins,
+        ).to(device)
+    else:
+        model = PolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=embed_dim, pokemon_dim=d_model, n_layers=n_layers,
+        ).to(device)
     if resume_ckpt and Path(resume_ckpt).exists():
         ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
         model.load_state_dict(ck.get("model", ck))
@@ -76,6 +90,8 @@ def _worker_init(resume_ckpt, device, d_model, n_layers, embed_dim):
     _W_INIT["model"] = model
     _W_INIT["featurizer"] = featurizer
     _W_INIT["device"] = device
+    _W_INIT["temporal"] = temporal
+    _W_INIT["context_len"] = context_len
 
 
 def _collect_slice(args_dict, step_games, worker_seed):
@@ -91,9 +107,13 @@ def _collect_slice(args_dict, step_games, worker_seed):
     model = _W_INIT["model"]
     featurizer = _W_INIT["featurizer"]
     device = _W_INIT["device"]
+    temporal = _W_INIT.get("temporal", False)
+    context_len = _W_INIT.get("context_len", 48)
     heur = heuristic_policy()
-    p1 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"])
-    p2 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"])
+    p1 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"],
+                   temporal=temporal, context_len=context_len)
+    p2 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"],
+                   temporal=temporal, context_len=context_len)
     heur_opp_frac = args_dict["heur_opp_frac"]
     records: list[GameRecord] = []
     for g in range(step_games):
@@ -118,7 +138,9 @@ def _eval_slice(seed_start, n):
     model = _W_INIT["model"]
     featurizer = _W_INIT["featurizer"]
     device = _W_INIT["device"]
-    pnn = nn_policy(model, featurizer, device, temperature=0.3)
+    pnn = nn_policy(model, featurizer, device, temperature=0.3,
+                    temporal=_W_INIT.get("temporal", False),
+                    context_len=_W_INIT.get("context_len", 48))
     pheur = heuristic_policy()
     wins = 0
     for g in range(n):
@@ -152,7 +174,8 @@ def _collect_parallel(games, args, epoch, model_ckpt_path, device):
         remaining -= n
     with ctx.Pool(args.workers, initializer=_worker_init,
                   initargs=(model_ckpt_path, device, args.d_model, args.n_layers,
-                            args.embed_dim)) as pool:
+                            args.embed_dim, args.temporal, args.temp_dim,
+                            args.temp_layers, args.context_len, args.twohot_bins)) as pool:
         results = pool.starmap(_collect_slice,
                                [(args_dict, n, st) for n, st in slices])
     records: list[GameRecord] = []
@@ -259,12 +282,18 @@ def records_to_batch_dict(
     records: list[GameRecord],
     config: PPOConfig,
     device: Optional[torch.device] = None,
+    context_len: int = 0,
 ) -> Optional[RolloutBatch]:
-    """Like rollout.records_to_batch but for dict-shaped features."""
+    """Like rollout.records_to_batch but for dict-shaped features.
+
+    When context_len > 0 (temporal net), also builds the flat turn-embedding
+    array and per-step history index matrix for the causal history stack.
+    """
     all_pids, all_pcont, all_field, all_amask = [], [], [], []
     all_actions, all_logprobs, all_values = [], [], []
     all_rewards, all_dones = [], []
     all_opp_actions, all_opp_tera = [], []
+    all_turn_embs, all_prev_acts, all_prev_rews = [], [], []
 
     for rec in records:
         if not rec.steps:
@@ -284,6 +313,10 @@ def records_to_batch_dict(
             all_dones.append(1.0 if step.done else 0.0)
             all_opp_actions.append(step.opp_action)
             all_opp_tera.append(step.opp_tera)
+            if context_len > 0:
+                all_turn_embs.append(torch.as_tensor(step.turn_emb))
+                all_prev_acts.append(step.prev_action)   # -1 sentinel fixed below
+                all_prev_rews.append(step.prev_reward)
 
     if not all_actions:
         return None
@@ -316,11 +349,25 @@ def records_to_batch_dict(
         all_ret[offset:offset+L] = ret
         offset += L
 
+    if context_len > 0:
+        from train.ppo import build_history_indices
+        turn_embs = torch.stack(all_turn_embs)          # (N, temp_dim)
+        hist_idx = build_history_indices(records, context_len)
+        # prev_action values: use NO_PREV_ACTION sentinel (= NUM_ACTIONS) for -1
+        prev_acts = torch.tensor(
+            [a if a >= 0 else NUM_ACTIONS for a in all_prev_acts], dtype=torch.long
+        )
+        prev_rews = torch.tensor(all_prev_rews, dtype=torch.long)
+    else:
+        turn_embs = hist_idx = prev_acts = prev_rews = None
+
     return RolloutBatch(
         pokemon_ids=pids, pokemon_cont=pcont, field=fld, action_mask=amask,
         actions=actions, old_log_probs=old_log_probs, returns=all_ret,
         advantages=all_adv, old_values=values,
         opp_actions=opp_actions, opp_tera_types=opp_tera,
+        turn_embs=turn_embs, hist_indices=hist_idx,
+        prev_actions=prev_acts, prev_rewards=prev_rews,
     )
 
 
@@ -348,6 +395,17 @@ def main():
     ap.add_argument("--d-model", type=int, default=128)
     ap.add_argument("--n-layers", type=int, default=2)
     ap.add_argument("--embed-dim", type=int, default=48)
+    # Temporal (Metamon-style) architecture
+    ap.add_argument("--temporal", action="store_true",
+                    help="use TemporalPolicyValueNetwork (causal transformer "
+                         "over battle history) instead of stateless v1")
+    ap.add_argument("--temp-dim", type=int, default=320)
+    ap.add_argument("--temp-layers", type=int, default=6)
+    ap.add_argument("--context-len", type=int, default=48,
+                    help="history window (turns) for temporal net")
+    ap.add_argument("--twohot-bins", type=int, default=0,
+                    help=">0: train value head as classification (Farebrother "
+                         "two-hot) with this many bins; 0 = scalar sigmoid")
     ap.add_argument("--ckpt-dir", default="checkpoints/headless")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--resume-ckpt", default=None,
@@ -420,17 +478,34 @@ def main():
             logger.info(f"resume arch inferred: d_model={args.d_model} n_layers={args.n_layers} "
                         f"embed_dim={args.embed_dim}")
 
-    model = PolicyValueNetwork(
-        species_vocab_size=len(vocabs.species),
-        move_vocab_size=len(vocabs.moves),
-        ability_vocab_size=len(vocabs.abilities),
-        item_vocab_size=len(vocabs.items),
-        embed_dim=args.embed_dim,
-        pokemon_dim=args.d_model,
-        n_layers=args.n_layers,
-    ).to(device)
+    if args.temporal:
+        from model.network import TemporalPolicyValueNetwork
+        model = TemporalPolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=args.embed_dim,
+            pokemon_dim=args.d_model,
+            n_layers=args.n_layers,
+            temp_dim=args.temp_dim,
+            temp_layers=args.temp_layers,
+            context_len=args.context_len,
+            twohot_value_bins=args.twohot_bins,
+        ).to(device)
+    else:
+        model = PolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=args.embed_dim,
+            pokemon_dim=args.d_model,
+            n_layers=args.n_layers,
+        ).to(device)
     n_params = model.count_parameters()
-    logger.info(f"model params: {n_params:,}")
+    logger.info(f"model params: {n_params:,} (temporal={args.temporal}, "
+                f"ctx={args.context_len if args.temporal else 0})")
 
     cfg = PPOConfig(
         lr=args.lr,
@@ -443,19 +518,36 @@ def main():
     # near the warm-start base so fine-tuning doesn't destroy its skills).
     ref_model = None
     if args.kl_ref_coef > 0 and args.resume_ckpt and Path(args.resume_ckpt).exists():
-        ref_model = PolicyValueNetwork(
-            species_vocab_size=len(vocabs.species),
-            move_vocab_size=len(vocabs.moves),
-            ability_vocab_size=len(vocabs.abilities),
-            item_vocab_size=len(vocabs.items),
-            embed_dim=args.embed_dim,
-            pokemon_dim=args.d_model,
-            n_layers=args.n_layers,
-        ).to(device)
+        if args.temporal:
+            from model.network import TemporalPolicyValueNetwork
+            ref_model = TemporalPolicyValueNetwork(
+                species_vocab_size=len(vocabs.species),
+                move_vocab_size=len(vocabs.moves),
+                ability_vocab_size=len(vocabs.abilities),
+                item_vocab_size=len(vocabs.items),
+                embed_dim=args.embed_dim,
+                pokemon_dim=args.d_model,
+                n_layers=args.n_layers,
+                temp_dim=args.temp_dim,
+                temp_layers=args.temp_layers,
+                context_len=args.context_len,
+                twohot_value_bins=args.twohot_bins,
+            ).to(device)
+        else:
+            ref_model = PolicyValueNetwork(
+                species_vocab_size=len(vocabs.species),
+                move_vocab_size=len(vocabs.moves),
+                ability_vocab_size=len(vocabs.abilities),
+                item_vocab_size=len(vocabs.items),
+                embed_dim=args.embed_dim,
+                pokemon_dim=args.d_model,
+                n_layers=args.n_layers,
+            ).to(device)
         rck = torch.load(args.resume_ckpt, map_location=device, weights_only=False)
         ref_model.load_state_dict(rck.get("model", rck))
         logger.info(f"KL reference loaded from {args.resume_ckpt}")
     trainer = PPOTrainer(model, cfg, device, ref_model=ref_model)
+
 
     # Resume warm-start checkpoint (BC'd heuristic policy) or previous run
     warm_ckpt = Path(args.resume_ckpt) if args.resume_ckpt else None
@@ -491,8 +583,10 @@ def main():
     for epoch in range(start_epoch, args.epochs):
         t0 = time.time()
         model.eval()
-        p1 = nn_policy(model, featurizer, device, temperature=args.temperature)
-        p2 = nn_policy(model, featurizer, device, temperature=args.temperature)
+        p1 = nn_policy(model, featurizer, device, temperature=args.temperature,
+                       temporal=args.temporal, context_len=args.context_len)
+        p2 = nn_policy(model, featurizer, device, temperature=args.temperature,
+                       temporal=args.temporal, context_len=args.context_len)
 
         # Parallel collection: workers load the current model from a temp file
         # (fork context inherits code; weights synced per-epoch via disk).
@@ -515,7 +609,8 @@ def main():
                                 record_steps=True)
                 records.append(rec)
 
-        batch = records_to_batch_dict(records, cfg)
+        batch = records_to_batch_dict(records, cfg,
+                                      context_len=args.context_len if args.temporal else 0)
         sp_wins = sum(1 for r in records if r.won)
         ep = {
             "epoch": epoch,
@@ -535,7 +630,8 @@ def main():
         # vs-heuristic eval (headless, honest M1 ruler: same algorithm + chart)
         if (epoch + 1) % args.eval_freq == 0:
             model.eval()
-            pnn = nn_policy(model, featurizer, device, temperature=0.3)
+            pnn = nn_policy(model, featurizer, device, temperature=0.3,
+                            temporal=args.temporal, context_len=args.context_len)
             pheur = heuristic_policy()
             wins = 0
             if args.workers > 1:
@@ -553,7 +649,9 @@ def main():
                 with ctx.Pool(min(args.workers, len(ev_slices)),
                               initializer=_worker_init,
                               initargs=(str(cur_path), device, args.d_model,
-                                        args.n_layers, args.embed_dim)) as pool:
+                                        args.n_layers, args.embed_dim, args.temporal,
+                                        args.temp_dim, args.temp_layers,
+                                        args.context_len, args.twohot_bins)) as pool:
                     results = pool.starmap(_eval_slice, ev_slices)
                 wins = sum(r[0] for r in results)
                 eval_games_run = sum(r[1] for r in results)

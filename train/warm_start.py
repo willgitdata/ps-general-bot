@@ -38,14 +38,18 @@ logger = logging.getLogger(__name__)
 
 
 def collect_heuristic_games(
-    n_games: int, seed: int = 0
-) -> tuple[list, list, list]:
-    """Play n_games heuristic-vs-heuristic headless; return (features_list,
-    actions_list, values_list). Features/actions from BOTH sides (so the policy
-    learns to be the heuristic from either side); value targets = the terminal
-    win outcome of each side's own perspective (1.0 if that side won, else 0.0),
-    so the warm-start also bootstraps the VALUE head that PPO needs — a random
-    value prior is why self-play PPO destroyed the warm policy."""
+    n_games: int, seed: int = 0, context_len: int = 48
+) -> tuple[list, list, list, list, list]:
+    """Play n_games heuristic-vs-heuristic headless; return (games, actions,
+    values, prev_actions, prev_rewards) where `games` is a list of per-game
+    feature lists (game boundaries preserved for history reconstruction),
+    `actions`/`values` likewise per-game; prev_* track each side's previous
+    decision within the game (-1 = first turn). Features/actions from BOTH
+    sides (so the policy learns to be the heuristic from either side); value
+    targets = the terminal win outcome of each side's own perspective (1.0 if
+    that side won, else 0.0), so the warm-start also bootstraps the VALUE head
+    that PPO needs — a random value prior is why self-play PPO destroyed the
+    warm policy."""
     from engine.selfplay import active_mon, game_over, _sample_branch
     from engine.selfplay import force_switch_move, heuristic_action
     from engine.wrapper import result_branches, apply_branch
@@ -53,12 +57,15 @@ def collect_heuristic_games(
     from engine.state_bridge import build_featurizer
 
     fz = build_featurizer(VocabSet.build(gen=9))
-    out_feats, out_acts, out_vals = [], [], []
+    out_games, out_acts, out_vals = [], [], []
+    out_prev_acts, out_prev_rews = [], []
     for g in range(n_games):
         team1, team2 = sample_team_pair(seed * 100000 + g)
         state = build_state(team1, team2)
-        # stash (feat, action, side) per decision so value can be tagged after
-        game_samples = []  # (feat, action, side)
+        # stash (feat, action, side, prev_action) per decision so value can be
+        # tagged after; prev actions tracked per side within the game.
+        game_samples = []  # (feat, action, side, prev_action)
+        prev_by_side = {1: -1, 2: -1}
         for turn in range(200):
             over = game_over(state)
             if over is not None:
@@ -72,7 +79,8 @@ def collect_heuristic_games(
                 f = fz.featurize(state, side, turn=turn)
                 a = move_str_to_action(fz, state, side, move)
                 if a is not None:
-                    game_samples.append((f, a, side))
+                    game_samples.append((f, a, side, prev_by_side[side]))
+                    prev_by_side[side] = a
             try:
                 branches = result_branches(state, m1, m2)
             except ValueError:
@@ -85,11 +93,68 @@ def collect_heuristic_games(
             s1_alive = any(m.hp > 0 for m in state.side_one.pokemon)
             s2_alive = any(m.hp > 0 for m in state.side_two.pokemon)
             over = 1 if (s1_alive and not s2_alive) else 2 if (s2_alive and not s1_alive) else 0
-        for f, a, side in game_samples:
-            out_feats.append(f)
-            out_acts.append(a)
-            out_vals.append(1.0 if (side == 1 and over == 1) or (side == 2 and over == 2) else 0.0)
-    return out_feats, out_acts, out_vals
+        g_feats, g_acts, g_vals, g_pa, g_pr = [], [], [], [], []
+        for f, a, side, pa in game_samples:
+            g_feats.append(f)
+            g_acts.append(a)
+            g_vals.append(1.0 if (side == 1 and over == 1) or (side == 2 and over == 2) else 0.0)
+            g_pa.append(pa)
+            g_pr.append(0)  # no mid-game reward signal in warm start
+        out_games.append(g_feats); out_acts.append(g_acts); out_vals.append(g_vals)
+        out_prev_acts.append(g_pa); out_prev_rews.append(g_pr)
+    return out_games, out_acts, out_vals, out_prev_acts, out_prev_rews
+
+
+def _temporal_bc_forward(model, pids, pcont, fld, amask, hist_idx,
+                         prev_acts, prev_rews, device, context_len, mb):
+    """End-to-end temporal BC forward for a minibatch of dataset indices.
+
+    Gathers each sample's K-turn raw-feature history from the FULL dataset
+    arrays (via hist_idx rows, -1 = pad), encodes history + current turn in
+    one batched pass (so gradients flow through the whole temporal chain),
+    and feeds the causal stack with prev-action/reward tokens per position.
+    """
+    B = mb.shape[0]
+    K = context_len
+    dev = device
+
+    h = hist_idx[mb].to(dev)                    # (B, K) with -1 = pad
+    valid = h >= 0
+    safe = h.clamp(min=0)
+
+    hp_ids = pids[safe].to(dev)                 # (B, K, 2, 6, 7)
+    hp_cont = pcont[safe].to(dev)               # (B, K, 2, 6, CONT)
+    hp_fld = fld[safe].to(dev)                  # (B, K, FIELD_DIM)
+    v = valid.to(dev).unsqueeze(-1)             # (B, K, 1)
+    hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
+    hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
+    hp_fld = hp_fld * v
+
+    # Encode history + current in ONE batched pass
+    cur_ids = pids[mb].to(dev)
+    cur_cont = pcont[mb].to(dev)
+    cur_fld = fld[mb].to(dev)
+    all_ids = torch.cat([hp_ids.reshape(B * K, 2, 6, 7), cur_ids], dim=0)
+    all_cont = torch.cat([hp_cont.reshape(B * K, 2, 6, -1), cur_cont], dim=0)
+    all_fld = torch.cat([hp_fld.reshape(B * K, -1), cur_fld], dim=0)
+    all_emb = model.encode_turn(all_ids, all_cont, all_fld)   # (B*(K+1), D)
+    hist_emb = all_emb[:B * K].reshape(B, K, -1)
+    cur_emb = all_emb[B * K:]
+
+    # Per-position prev-action/reward for history (gathered like features)
+    hpa = prev_acts[safe].to(dev)
+    hpa = torch.where(valid.to(dev), hpa, torch.full_like(hpa, NUM_ACTIONS))
+    hpr = prev_rews[safe].to(dev)
+    hpr = torch.where(valid.to(dev), hpr, torch.zeros_like(hpr))
+    pa = prev_acts[mb].to(dev)
+    pr = prev_rews[mb].to(dev)
+
+    return model.forward(
+        cur_ids, cur_cont, cur_fld, amask[mb].to(dev),
+        history_embs=hist_emb, history_mask=valid.to(dev),
+        prev_action=pa, prev_reward=pr, cur_emb=cur_emb,
+        hist_prev_actions=hpa, hist_prev_rewards=hpr,
+    )
 
 
 def move_str_to_action(fz, state, side, move_str: str):
@@ -120,6 +185,12 @@ def main():
     ap.add_argument("--d-model", type=int, default=128)
     ap.add_argument("--n-layers", type=int, default=3)
     ap.add_argument("--embed-dim", type=int, default=48)
+    ap.add_argument("--temporal", action="store_true",
+                    help="train TemporalPolicyValueNetwork (BC over battle history)")
+    ap.add_argument("--temp-dim", type=int, default=320)
+    ap.add_argument("--temp-layers", type=int, default=6)
+    ap.add_argument("--context-len", type=int, default=48)
+    ap.add_argument("--twohot-bins", type=int, default=0)
     ap.add_argument("--out-ckpt", default="checkpoints/headless_warm/best_model.pt")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--seed", type=int, default=0)
@@ -133,48 +204,94 @@ def main():
     vocabs = VocabSet.build(gen=9)
     featurizer = build_featurizer(vocabs)
 
-    model = PolicyValueNetwork(
-        species_vocab_size=len(vocabs.species),
-        move_vocab_size=len(vocabs.moves),
-        ability_vocab_size=len(vocabs.abilities),
-        item_vocab_size=len(vocabs.items),
-        embed_dim=args.embed_dim, pokemon_dim=args.d_model, n_layers=args.n_layers,
-    ).to(device)
+    if args.temporal:
+        from model.network import TemporalPolicyValueNetwork
+        model = TemporalPolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=args.embed_dim, pokemon_dim=args.d_model, n_layers=args.n_layers,
+            temp_dim=args.temp_dim, temp_layers=args.temp_layers,
+            context_len=args.context_len, twohot_value_bins=args.twohot_bins,
+        ).to(device)
+    else:
+        model = PolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=args.embed_dim, pokemon_dim=args.d_model, n_layers=args.n_layers,
+        ).to(device)
     logger.info(f"model params: {model.count_parameters():,}")
 
-    # 1) collect supervision
+    # 1) collect supervision (per-game lists so history windows are valid)
     t0 = time.time()
     logger.info(f"collecting {args.bc_games} heuristic self-play games (headless)...")
-    feats, acts, vals = [], [], []
+    games, acts, vals, prev_acts, prev_rews = [], [], [], [], []
     # chunk to bound memory: 4 chunks of bc_games/4
     chunk = max(1, args.bc_games // 4)
     for c in range(0, args.bc_games, chunk):
         n = min(chunk, args.bc_games - c)
-        f, a, v = collect_heuristic_games(n, seed=args.seed + c)
-        feats.extend(f); acts.extend(a); vals.extend(v)
-        logger.info(f"  chunk {c // chunk}: {len(f)} samples (total {len(acts)})")
+        g, a, v, pa, pr = collect_heuristic_games(n, seed=args.seed + c)
+        games.extend(g); acts.extend(a); vals.extend(v)
+        prev_acts.extend(pa); prev_rews.extend(pr)
+        n_samples = sum(len(x) for x in games)
+        logger.info(f"  chunk {c // chunk}: {n_samples} samples")
     elapsed = time.time() - t0
-    logger.info(f"collected {len(acts)} supervision samples in {elapsed:.0f}s "
-                f"({len(acts)/max(elapsed,1):.0f} samples/s)")
-    if not acts:
+    if not acts or not any(acts):
         logger.error("NO SAMPLES — supervision empty, aborting")
         return
+    n_total = sum(len(g) for g in games)
+    logger.info(f"collected {n_total} supervision samples in {elapsed:.0f}s "
+                f"({n_total/max(elapsed,1):.0f} samples/s)")
 
-    pids = torch.stack([f["pokemon_ids"] for f in feats])
-    pcont = torch.stack([f["pokemon_cont"] for f in feats])
-    fld = torch.stack([f["field"] for f in feats])
-    amask = torch.stack([f["action_mask"] for f in feats])
-    acts_t = torch.tensor(acts, dtype=torch.long)
-    vals_t = torch.tensor(vals, dtype=torch.float32)
+    # Flatten per-game lists into arrays, keeping boundaries for history.
+    flat_feats = [f for g in games for f in g]
+    flat_acts = [a for g in acts for a in g]
+    flat_vals = [v for g in vals for v in g]
+    flat_pa = [p for g in prev_acts for p in g]
+    flat_pr = [r for g in prev_rews for r in g]
+    pids = torch.stack([f["pokemon_ids"] for f in flat_feats])
+    pcont = torch.stack([f["pokemon_cont"] for f in flat_feats])
+    fld = torch.stack([f["field"] for f in flat_feats])
+    amask = torch.stack([f["action_mask"] for f in flat_feats])
+    acts_t = torch.tensor(flat_acts, dtype=torch.long)
+    vals_t = torch.tensor(flat_vals, dtype=torch.float32)
     logger.info(f"pids {tuple(pids.shape)} pcont {tuple(pcont.shape)} "
                 f"field {tuple(fld.shape)} mask {tuple(amask.shape)} acts {acts_t.shape}")
+
+    # Temporal dataset extras: per-game history indices + prev-action/reward
+    if args.temporal:
+        dummy_records = []  # rebuild GameRecord-like step counts
+        from engine.selfplay import StepRecord, GameRecord
+        for g_feats in games:
+            dummy_records.append(GameRecord(steps=[
+                StepRecord(features={}, action=0, log_prob=0.0, value=0.0)
+                for _ in g_feats
+            ]))
+        from train.ppo import build_history_indices
+        hist_idx = build_history_indices(dummy_records, args.context_len)
+        prev_acts_t = torch.tensor(
+            [p if p >= 0 else NUM_ACTIONS for p in flat_pa], dtype=torch.long
+        )
+        prev_rews_t = torch.tensor(flat_pr, dtype=torch.long)
+        logger.info("temporal BC: hist_idx %s ctx %d", tuple(hist_idx.shape),
+                    args.context_len)
+
     # Persist the BC dataset so online RL can keep it in the batch
     # (best practice: demos remain in the buffer throughout RL — Residual
     #  Off-Policy RL; prevents forgetting base skills during fine-tuning).
     bc_path = Path(args.out_ckpt).parent / "bc_dataset.pt"
-    torch.save({"pids": pids, "pcont": pcont, "field": fld,
-                "amask": amask, "acts": acts_t, "vals": vals_t}, bc_path)
-    logger.info(f"saved BC dataset ({len(acts)} samples) -> {bc_path}")
+    bc_dict = {"pids": pids, "pcont": pcont, "field": fld,
+               "amask": amask, "acts": acts_t, "vals": vals_t}
+    if args.temporal:
+        bc_dict["hist_idx"] = hist_idx
+        bc_dict["prev_acts"] = prev_acts_t
+        bc_dict["prev_rews"] = prev_rews_t
+        bc_dict["context_len"] = args.context_len
+    torch.save(bc_dict, bc_path)
+    logger.info(f"saved BC dataset ({n_total} samples) -> {bc_path}")
 
     ds = TensorDataset(pids, pcont, fld, amask, acts_t, vals_t)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True)
@@ -187,19 +304,39 @@ def main():
         model.train()
         tot_loss = 0.0; tot = 0; hits = 0
         n_batches = 0
-        for p, pc, fl, am, ac, vl in dl:
-            p, pc, fl, am, ac, vl = (p.to(device), pc.to(device), fl.to(device),
-                                     am.to(device), ac.to(device), vl.to(device))
-            out = model(p, pc, fl, am)
-            lg = out.policy_logits
-            pol_loss = F.cross_entropy(lg, ac)
-            val_loss = F.binary_cross_entropy(out.value.squeeze(-1), vl)
-            loss = pol_loss + 0.5 * val_loss
-            opt.zero_grad(); loss.backward(); opt.step()
-            tot_loss += pol_loss.item(); n_batches += 1
-            with torch.no_grad():
-                hits += (lg.argmax(1) == ac).sum().item()
-            tot += ac.shape[0]
+        if args.temporal:
+            # Manual batching: we need dataset indices (row i -> hist_idx[i])
+            # to gather the K-turn history; the shuffled DataLoader destroys them.
+            order = torch.randperm(n_total)
+            for start in range(0, n_total, args.batch_size):
+                mb = order[start:start + args.batch_size]
+                out = _temporal_bc_forward(
+                    model, pids, pcont, fld, amask, hist_idx,
+                    prev_acts_t, prev_rews_t, device, args.context_len, mb,
+                )
+                lg = out.policy_logits
+                pol_loss = F.cross_entropy(lg, acts_t[mb])
+                val_loss = F.binary_cross_entropy(out.value.squeeze(-1), vals_t[mb])
+                loss = pol_loss + 0.5 * val_loss
+                opt.zero_grad(); loss.backward(); opt.step()
+                tot_loss += pol_loss.item(); n_batches += 1
+                with torch.no_grad():
+                    hits += (lg.argmax(1) == acts_t[mb]).sum().item()
+                tot += mb.shape[0]
+        else:
+            for p, pc, fl, am, ac, vl in dl:
+                p, pc, fl, am, ac, vl = (p.to(device), pc.to(device), fl.to(device),
+                                         am.to(device), ac.to(device), vl.to(device))
+                out = model(p, pc, fl, am)
+                lg = out.policy_logits
+                pol_loss = F.cross_entropy(lg, ac)
+                val_loss = F.binary_cross_entropy(out.value.squeeze(-1), vl)
+                loss = pol_loss + 0.5 * val_loss
+                opt.zero_grad(); loss.backward(); opt.step()
+                tot_loss += pol_loss.item(); n_batches += 1
+                with torch.no_grad():
+                    hits += (lg.argmax(1) == ac).sum().item()
+                tot += ac.shape[0]
         acc = hits / max(tot, 1)
         logger.info(f"BC epoch {ep}: policy_loss {tot_loss/max(n_batches,1):.4f} acc {acc:.3f}")
         if acc > best_acc:

@@ -32,10 +32,15 @@ import poke_engine
 
 from engine.game_data import load_move_attrs, load_type_chart
 from engine.wrapper import apply_branch, result_branches
+from model.features import NUM_ACTIONS
 
 logger = logging.getLogger(__name__)
 
 MAX_TURNS = 200
+
+# Sentinel prev-action id: NUM_ACTIONS means "no previous action" (first turn).
+# The temporal net's prev_action_embed has NUM_ACTIONS + 1 rows.
+NO_PREV_ACTION = NUM_ACTIONS
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +271,12 @@ class StepRecord:
     done: bool = False
     opp_action: int = -1
     opp_tera: int = -1
+    # Temporal-net fields (v2): the per-turn embedding computed by the worker
+    # (used to rebuild each sample's K-turn history at batch time), plus the
+    # previous action / reward classes for the current turn's token.
+    turn_emb: Optional[object] = None   # np.ndarray (temp_dim,) float32
+    prev_action: int = -1               # -1 = first turn (no prev action)
+    prev_reward: int = 0                # 0/1 win class of the PREVIOUS turn
 
 
 @dataclass
@@ -276,9 +287,32 @@ class GameRecord:
     tag: str = ""
 
 
-def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float = 0.0):
-    """Build an NN policy closure: (state, side, turn) -> (move_string, StepRecord)."""
+def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float = 0.0,
+              temporal: bool = False, context_len: int = 48):
+    """Build an NN policy closure: (state, side, turn) -> (move_string, StepRecord).
+
+    With temporal=True (TemporalPolicyValueNetwork), the closure keeps a
+    per-game deque of turn embeddings (the encoder output), feeds it to the
+    temporal stack, and records turn_emb/prev_action/prev_reward on the step.
+    play_game() calls policy.reset() at the start of each game (attribute-based
+    hook; plain stateless policies have no reset() and are unaffected).
+    """
     import math
+    import numpy as np
+    from collections import deque
+
+    _state = {
+        "hist": None,        # deque of np arrays (temp_dim,) — PREVIOUS turns
+        "prev_action": -1,   # action taken on the previous turn (ours)
+        "prev_reward": 0,    # 0 (neutral) — win class arrives only at game end
+        "n_turns": 0,
+    }
+
+    def _reset():
+        _state["hist"] = deque(maxlen=context_len)
+        _state["prev_action"] = -1
+        _state["prev_reward"] = 0
+        _state["n_turns"] = 0
 
     def _policy(state, side, turn=0):
         feat = featurizer.featurize(state, side, turn=turn)
@@ -287,7 +321,36 @@ def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float 
             pcont = feat["pokemon_cont"].unsqueeze(0).to(device)
             fld = feat["field"].unsqueeze(0).to(device)
             amask = feat["action_mask"].unsqueeze(0).to(device)
-            out = model.forward(pids, pcont, fld, amask)
+
+            if temporal:
+                # Rebuild the fixed-size history window from the deque
+                # (oldest left). Pad any missing turns with zeros.
+                K = context_len
+                hist = list(_state["hist"])                       # newest last
+                hist = hist[-(K - 1):] if K > 1 else []
+                n_missing = K - len(hist)
+                hist_feats = [np.zeros((model.temp_dim,), dtype=np.float32)] * n_missing + hist
+                hist_t = torch.from_numpy(np.stack(hist_feats)).unsqueeze(0).to(device)
+                bmask = np.zeros(K, dtype=bool)
+                bmask[n_missing:] = True
+                hist_mask = torch.from_numpy(bmask).unsqueeze(0).to(device)
+
+                pa = _state["prev_action"] if _state["prev_action"] >= 0 else NO_PREV_ACTION
+                pr = _state["prev_reward"]
+                cur_emb = model.encode_turn(pids, pcont, fld)  # (1, temp_dim)
+                out = model.forward(
+                    pids, pcont, fld, amask,
+                    history_embs=hist_t, history_mask=hist_mask,
+                    prev_action=torch.tensor([pa], device=device),
+                    prev_reward=torch.tensor([pr], device=device),
+                    cur_emb=cur_emb,
+                )
+                # Append this turn's embedding AFTER the forward (it becomes
+                # part of the NEXT turn's history).
+                _state["hist"].append(cur_emb[0].cpu().numpy().astype(np.float32))
+            else:
+                out = model.forward(pids, pcont, fld, amask)
+
             logits = out.policy_logits
             if temperature is not None and temperature > 0:
                 logits = logits / max(temperature, 1e-3)
@@ -296,18 +359,27 @@ def nn_policy(model, featurizer, device, temperature: float = 1.0, noise: float 
                 log_prob = dist.log_prob(action)
             else:
                 action = logits.argmax(dim=-1)
-                # greedy: log_prob undefined for PPO reuse but fine for eval
                 log_prob = torch.zeros_like(action, dtype=torch.float32)
             value = out.value.squeeze(-1)
         a = int(action.item())
         move_str = featurizer.action_to_move_string(state, side, a)
+
         step = StepRecord(
             features=feat, action=a,
             log_prob=float(log_prob.item()),
             value=float(value.item()),
+            turn_emb=(_state["hist"][-1].copy() if temporal else None),
+            prev_action=_state["prev_action"],
+            prev_reward=_state["prev_reward"],
         )
+        # Track for the NEXT turn
+        _state["prev_action"] = a
+        _state["prev_reward"] = 0
+        _state["n_turns"] += 1
         return move_str, step
 
+    if temporal:
+        _policy.reset = _reset
     return _policy
 
 
@@ -360,6 +432,11 @@ def play_game(
     """
     rec = GameRecord(tag=tag)
     turn = 0
+    # Per-game state reset for stateful (temporal) policies
+    for pol in (p1_policy, p2_policy):
+        reset = getattr(pol, "reset", None)
+        if callable(reset):
+            reset()
     while turn < max_turns:
         over = game_over(state)
         if over is not None:
