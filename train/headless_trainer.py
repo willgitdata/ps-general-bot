@@ -127,7 +127,7 @@ def _collect_parallel(games, args, epoch, model_ckpt_path, device):
         # serial fallback: collect inside the main process (requires the
         # caller to have set _W_INIT via _worker_init, or monkeypatch below)
         return _collect_slice(args_dict, games, base)
-    ctx = mp.get_context("fork")
+    ctx = mp.get_context("spawn")
     chunk = max(1, games // args.workers)
     slices = []
     remaining = games
@@ -519,7 +519,7 @@ def main():
                     ev_slices.append((base + w * chunk, n))
                     remaining -= n
                     w += 1
-                ctx = mp.get_context("fork")
+                ctx = mp.get_context("spawn")
                 with ctx.Pool(min(args.workers, len(ev_slices)),
                               initializer=_worker_init,
                               initargs=(str(cur_path), device, args.d_model,
