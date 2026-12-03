@@ -27,15 +27,31 @@ def main():
     vocabs = VocabSet.build(gen=9)
     featurizer = build_featurizer(vocabs)
 
-    ck = torch.load(args.ckpt, map_location=device, weights_only=False)
+    ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    # warm-start checkpoints and per-epoch saves lack "config"; infer arch
+    # from the state_dict like headless_trainer does.
+    cfgd = ck.get("config", {}) if isinstance(ck, dict) else {}
+    if not cfgd and isinstance(ck, dict) and "model" in ck:
+        import re as _re
+        _sd = ck["model"]
+        _layer_ids = sorted({int(_re.match(
+            r"transformer\.layers\.(\d+)\.self_attn\.in_proj_weight", k).group(1))
+            for k in _sd if _re.match(
+            r"transformer\.layers\.(\d+)\.self_attn\.in_proj_weight", k)})
+        if _layer_ids:
+            cfgd["n_layers"] = _layer_ids[-1] + 1
+        if "transformer.layers.0.self_attn.in_proj_weight" in _sd:
+            cfgd["d_model"] = _sd["transformer.layers.0.self_attn.in_proj_weight"].shape[0] // 3
+            cfgd["embed_dim"] = ck["model"]["embedding.embed.weight"].shape[1] \
+                if "embedding.embed.weight" in ck["model"] else 48
     model = PolicyValueNetwork(
         species_vocab_size=len(vocabs.species),
         move_vocab_size=len(vocabs.moves),
         ability_vocab_size=len(vocabs.abilities),
         item_vocab_size=len(vocabs.items),
-        embed_dim=ck["config"].get("embed_dim", 48),
-        pokemon_dim=ck["config"].get("d_model", 128),
-        n_layers=ck["config"].get("n_layers", 3),
+        embed_dim=cfgd.get("embed_dim", 48),
+        pokemon_dim=cfgd.get("d_model", 128),
+        n_layers=cfgd.get("n_layers", 3),
     ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
