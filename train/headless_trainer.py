@@ -17,6 +17,10 @@ Jaxcalibur lessons honored (article + our ppo.py already implements):
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import argparse
 import json
 import logging
@@ -26,6 +30,8 @@ from pathlib import Path
 from typing import Optional
 
 import torch
+
+torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "1")))
 
 from engine.selfplay import (
     GameRecord, StepRecord, heuristic_policy, nn_policy, play_game,
@@ -352,6 +358,11 @@ def main():
                          "each worker loads its own model copy and plays a slice")
     ap.add_argument("--log-file", default=None)
     args = ap.parse_args()
+
+    # Parent process: training benefits from threading; spawn workers are
+    # deliberately pinned to 1 thread at module import (OMP_NUM_THREADS=1).
+    if args.workers > 1:
+        torch.set_num_threads(min(8, os.cpu_count() or 8))
 
     logging.basicConfig(
         level=logging.INFO,
