@@ -120,8 +120,8 @@ def _encode_all_turns(model, pids, pcont, fld, batch=4096, device=None):
         for i in range(0, pids.shape[0], batch):
             ids = pids[i:i+batch].to(device)
             cont = pcont[i:i+batch].to(device)
-            fld = fld[i:i+batch].to(device)
-            embs.append(model.encode_turn(ids, cont, fld).cpu())
+            fld_b = fld[i:i+batch].to(device)
+            embs.append(model.encode_turn(ids, cont, fld_b).cpu())
         return torch.cat(embs, dim=0)  # (N, temp_dim)
 
 
