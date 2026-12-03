@@ -30,7 +30,12 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     entropy_coef: float = 0.01
     kl_uniform_coef: float = 0.005  # KL-to-uniform reg
+    kl_ref_coef: float = 0.0        # KL-to-warm-reference-policy reg (best practice:
+                                    # tether RL to the pretrained policy, morim3/ANCHOR)
     value_coef: float = 0.5
+    bc_replay_coef: float = 0.0     # auxiliary BC loss on warm-start data kept in the
+                                    # online batch (Residual Off-Policy RL: demo data
+                                    # remains in the buffer throughout RL)
     opp_action_coef: float = 0.1    # aux: opponent action prediction
     opp_type_coef: float = 0.05     # aux: opponent tera type prediction
     ppo_epochs: int = 4
@@ -108,14 +113,39 @@ def kl_to_uniform(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return kl.mean()
 
 
+def kl_to_ref(logits: torch.Tensor, ref_logits: torch.Tensor,
+              mask: torch.Tensor) -> torch.Tensor:
+    """KL(current policy || reference policy) over legal actions.
+
+    Best practice for warm-start RL (morim3, ANCHOR, NetHack): tether the
+    online policy to the pretrained reference so fine-tuning doesn't destroy
+    the base skills ("that tether is what stops exploration from running
+    away"). Direction: current || ref (we penalize the current model for
+    deviating from the reference distribution).
+    """
+    masked = logits.masked_fill(mask == 0, -1e9)
+    policy = F.softmax(masked, dim=-1)
+    ref_masked = ref_logits.masked_fill(mask == 0, -1e9)
+    ref = F.softmax(ref_masked, dim=-1).detach()
+    log_ratio = torch.log((policy / ref.clamp(min=1e-8)).clamp(min=1e-8))
+    return (policy * log_ratio * mask).sum(dim=-1).mean()
+
+
 class PPOTrainer:
     """PPO trainer for the policy-value network."""
 
     def __init__(self, model: PolicyValueNetwork, config: PPOConfig,
-                 device: torch.device = torch.device("cpu")):
+                 device: torch.device = torch.device("cpu"),
+                 ref_model: Optional[PolicyValueNetwork] = None):
         self.model = model
         self.config = config
         self.device = device
+        # Frozen pretrained reference (warm-start policy) — KL-anchor target.
+        self.ref_model = ref_model
+        if self.ref_model is not None:
+            self.ref_model.eval()
+            for p in self.ref_model.parameters():
+                p.requires_grad = False
         self.optimizer = optim.AdamW(
             model.parameters(),
             lr=config.lr,
@@ -126,8 +156,17 @@ class PPOTrainer:
             self.optimizer, T_0=1000, T_mult=2
         )
 
-    def train_on_batch(self, batch: RolloutBatch) -> dict:
+    def train_on_batch(self, batch: RolloutBatch,
+                       bc_dataset: Optional[dict] = None,
+                       bc_coef: float = 0.0) -> dict:
         """Run PPO_EPOCHS of minibatch updates on the rollout batch.
+
+        `bc_dataset` (optional): warm-start data kept in the online batch —
+        {'pids','pcont','field','amask','acts'} tensors. When given, each
+        minibatch also samples from it and adds bc_coef * CE(policy, bc_action),
+        the "demos remain in the buffer throughout RL" best practice
+        (Residual Off-Policy RL). Prevents the RL phase from forgetting the
+        base skills while it learns the exploit.
 
         Returns a dict of loss metrics for logging.
         """
@@ -155,6 +194,8 @@ class PPOTrainer:
             "value_loss": 0.0,
             "entropy": 0.0,
             "kl_uniform": 0.0,
+            "kl_ref": 0.0,
+            "bc_loss": 0.0,
             "opp_action_loss": 0.0,
             "opp_type_loss": 0.0,
             "total_loss": 0.0,
@@ -203,6 +244,34 @@ class PPOTrainer:
                 # --- KL-to-uniform regularization ---
                 kl_unif = kl_to_uniform(net_out.policy_logits, amask[mb_idx])
 
+                # --- KL-to-warm-reference regularization (best practice:
+                #     tether the online policy to the pretrained base so RL
+                #     doesn't destroy the warm-start skills) ---
+                kl_ref = torch.tensor(0.0, device=self.device)
+                if self.ref_model is not None and cfg.kl_ref_coef > 0:
+                    with torch.no_grad():
+                        ref_out = self.ref_model.forward(
+                            pids[mb_idx], pcont[mb_idx], field[mb_idx], amask[mb_idx]
+                        )
+                    kl_ref = kl_to_ref(
+                        net_out.policy_logits, ref_out.policy_logits, amask[mb_idx]
+                    )
+
+                # --- BC replay: warm-start demos kept in the online batch ---
+                bc_loss = torch.tensor(0.0, device=self.device)
+                if bc_dataset is not None and bc_coef > 0 and bc_dataset["acts"].shape[0] > 0:
+                    bsz = mb_idx.shape[0]
+                    bc_perm = torch.randint(0, bc_dataset["acts"].shape[0], (bsz,))
+                    bc_pids = bc_dataset["pids"][bc_perm].to(self.device)
+                    bc_pcont = bc_dataset["pcont"][bc_perm].to(self.device)
+                    bc_fld = bc_dataset["field"][bc_perm].to(self.device)
+                    bc_amask = bc_dataset["amask"][bc_perm].to(self.device)
+                    bc_act = bc_dataset["acts"][bc_perm].to(self.device)
+                    bc_out = self.model.forward(bc_pids, bc_pcont, bc_fld, bc_amask)
+                    # Masked CE over legal actions only
+                    bc_masked = bc_out.policy_logits.masked_fill(bc_amask == 0, -1e9)
+                    bc_loss = F.cross_entropy(bc_masked, bc_act)
+
                 # --- Aux: opponent action prediction ---
                 valid_opp = opp_actions[mb_idx] >= 0
                 if valid_opp.any():
@@ -229,6 +298,8 @@ class PPOTrainer:
                     + cfg.value_coef * value_loss
                     + cfg.entropy_coef * entropy_loss
                     + cfg.kl_uniform_coef * kl_unif
+                    + cfg.kl_ref_coef * kl_ref
+                    + bc_coef * bc_loss
                     + cfg.opp_action_coef * opp_act_loss
                     + cfg.opp_type_coef * opp_type_loss
                 )
@@ -247,6 +318,8 @@ class PPOTrainer:
                 metrics["value_loss"] += value_loss.item()
                 metrics["entropy"] += -entropy_loss.item()
                 metrics["kl_uniform"] += kl_unif.item()
+                metrics["kl_ref"] += kl_ref.item()
+                metrics["bc_loss"] += bc_loss.item()
                 metrics["opp_action_loss"] += opp_act_loss.item()
                 metrics["opp_type_loss"] += opp_type_loss.item()
                 metrics["total_loss"] += loss.item()

@@ -232,6 +232,12 @@ def main():
     ap.add_argument("--heur-opp-frac", type=float, default=0.4,
                     help="fraction of self-play games that train against the "
                          "heuristic instead of a mirror (best-response to M1)")
+    ap.add_argument("--kl-ref-coef", type=float, default=0.0,
+                    help="KL-to-warm-reference-policy reg coefficient (best "
+                         "practice: tether RL to the pretrained base policy)")
+    ap.add_argument("--bc-replay-coef", type=float, default=0.0,
+                    help="aux BC loss coef on warm-start data kept in the "
+                         "online batch (demo replay throughout RL)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-file", default=None)
     args = ap.parse_args()
@@ -268,8 +274,26 @@ def main():
         lr=args.lr,
         ppo_epochs=args.ppo_epochs,
         minibatch_size=args.minibatch,
+        kl_ref_coef=args.kl_ref_coef,
+        bc_replay_coef=args.bc_replay_coef,
     )
-    trainer = PPOTrainer(model, cfg, device)
+    # Frozen reference model for KL tethering (best practice: keep RL policy
+    # near the warm-start base so fine-tuning doesn't destroy its skills).
+    ref_model = None
+    if args.kl_ref_coef > 0 and args.resume_ckpt and Path(args.resume_ckpt).exists():
+        ref_model = PolicyValueNetwork(
+            species_vocab_size=len(vocabs.species),
+            move_vocab_size=len(vocabs.moves),
+            ability_vocab_size=len(vocabs.abilities),
+            item_vocab_size=len(vocabs.items),
+            embed_dim=args.embed_dim,
+            pokemon_dim=args.d_model,
+            n_layers=args.n_layers,
+        ).to(device)
+        rck = torch.load(args.resume_ckpt, map_location=device, weights_only=False)
+        ref_model.load_state_dict(rck.get("model", rck))
+        logger.info(f"KL reference loaded from {args.resume_ckpt}")
+    trainer = PPOTrainer(model, cfg, device, ref_model=ref_model)
 
     # Resume warm-start checkpoint (BC'd heuristic policy) or previous run
     warm_ckpt = Path(args.resume_ckpt) if args.resume_ckpt else None
@@ -288,6 +312,17 @@ def main():
         logger.info(f"warm-started from {warm_ckpt} (bc_acc={ck.get('bc_acc', '?')})")
 
     history = []
+
+    # BC-replay dataset: warm-start demos kept in the online batch (best
+    # practice: demos remain in the buffer throughout RL).
+    bc_dataset = None
+    if args.bc_replay_coef > 0 and args.resume_ckpt:
+        bc_path = Path(args.resume_ckpt).parent / "bc_dataset.pt"
+        if bc_path.exists():
+            bc_dataset = torch.load(bc_path, map_location="cpu", weights_only=False)
+            logger.info(f"BC-replay dataset loaded: {bc_dataset['acts'].shape[0]} samples")
+        else:
+            logger.warning(f"--bc-replay-coef >0 but no {bc_path}; skipping replay")
 
     heur = heuristic_policy()
 
@@ -325,7 +360,8 @@ def main():
 
         if batch is not None:
             model.train()
-            metrics = trainer.train_on_batch(batch)
+            metrics = trainer.train_on_batch(batch, bc_dataset=bc_dataset,
+                                             bc_coef=args.bc_replay_coef)
             ep.update({k: v for k, v in metrics.items() if isinstance(v, (int, float))})
 
         # vs-heuristic eval (headless, honest M1 ruler: same algorithm + chart)

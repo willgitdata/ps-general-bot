@@ -168,6 +168,13 @@ def main():
     vals_t = torch.tensor(vals, dtype=torch.float32)
     logger.info(f"pids {tuple(pids.shape)} pcont {tuple(pcont.shape)} "
                 f"field {tuple(fld.shape)} mask {tuple(amask.shape)} acts {acts_t.shape}")
+    # Persist the BC dataset so online RL can keep it in the batch
+    # (best practice: demos remain in the buffer throughout RL — Residual
+    #  Off-Policy RL; prevents forgetting base skills during fine-tuning).
+    bc_path = Path(args.out_ckpt).parent / "bc_dataset.pt"
+    torch.save({"pids": pids, "pcont": pcont, "field": fld,
+                "amask": amask, "acts": acts_t, "vals": vals_t}, bc_path)
+    logger.info(f"saved BC dataset ({len(acts)} samples) -> {bc_path}")
 
     ds = TensorDataset(pids, pcont, fld, amask, acts_t, vals_t)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True)
