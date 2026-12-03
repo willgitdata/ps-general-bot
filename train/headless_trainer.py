@@ -627,6 +627,19 @@ def main():
                                              bc_coef=args.bc_replay_coef)
             ep.update({k: v for k, v in metrics.items() if isinstance(v, (int, float))})
 
+        # Per-epoch: precompute BC-dataset history embeddings for temporal BC
+        # replay (48x redundancy cut vs encoding per minibatch). The embed is a
+        # conditioning feature — recomputed once per epoch with the current
+        # encoder so it tracks training drift.
+        if bc_dataset is not None and args.temporal and bc_dataset.get("hist_idx") is not None:
+            from train.warm_start import _encode_all_turns
+            t_bc = time.time()
+            bc_dataset["hist_embs"] = _encode_all_turns(
+                model, bc_dataset["pids"], bc_dataset["pcont"],
+                bc_dataset["field"], batch=4096, device=device)
+            logger.info(f"BC history embeddings cached ({bc_dataset['hist_embs'].shape[0]} "
+                        f"turns, {time.time()-t_bc:.0f}s)")
+
         # vs-heuristic eval (headless, honest M1 ruler: same algorithm + chart)
         if (epoch + 1) % args.eval_freq == 0:
             model.eval()

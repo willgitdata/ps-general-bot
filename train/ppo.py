@@ -352,28 +352,34 @@ class PPOTrainer:
                     bc_amask = bc_dataset["amask"][bc_perm].to(self.device)
                     bc_act = bc_dataset["acts"][bc_perm].to(self.device)
                     if temporal and "hist_idx" in bc_dataset and bc_dataset["hist_idx"] is not None:
-                        # Temporal BC-replay: gather raw-feature history windows.
                         hi = bc_dataset["hist_idx"][bc_perm].to(self.device)
                         valid = hi >= 0
                         safe = hi.clamp(min=0)
-                        hp_ids = bc_dataset["pids"][safe].to(self.device)
-                        hp_cont = bc_dataset["pcont"][safe].to(self.device)
-                        hp_fld = bc_dataset["field"][safe].to(self.device)
                         K = bc_dataset.get("context_len", 48)
-                        v = valid.to(self.device).unsqueeze(-1)
-                        hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
-                        hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
-                        hp_fld = hp_fld * v
-                        B = bsz
-                        all_ids = torch.cat(
-                            [hp_ids.reshape(B * K, 2, 6, 7), bc_pids], dim=0)
-                        all_cont = torch.cat(
-                            [hp_cont.reshape(B * K, 2, 6, -1), bc_pcont], dim=0)
-                        all_fld = torch.cat(
-                            [hp_fld.reshape(B * K, -1), bc_fld], dim=0)
-                        all_emb = self.model.encode_turn(all_ids, all_cont, all_fld)
-                        hist_emb = all_emb[:B * K].reshape(B, K, -1)
-                        cur_emb = all_emb[B * K:]
+                        if bc_dataset.get("hist_embs") is not None:
+                            # Precomputed once per epoch by the trainer (48x
+                            # redundancy cut — current turn still encoded live).
+                            hist_emb = bc_dataset["hist_embs"][safe].to(self.device)
+                        else:
+                            # Fallback: gather raw features and encode.
+                            hp_ids = bc_dataset["pids"][safe].to(self.device)
+                            hp_cont = bc_dataset["pcont"][safe].to(self.device)
+                            hp_fld = bc_dataset["field"][safe].to(self.device)
+                            v = valid.to(self.device).unsqueeze(-1)
+                            hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
+                            hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
+                            hp_fld = hp_fld * v
+                            B = bsz
+                            all_ids = torch.cat(
+                                [hp_ids.reshape(B * K, 2, 6, 7), bc_pids], dim=0)
+                            all_cont = torch.cat(
+                                [hp_cont.reshape(B * K, 2, 6, -1), bc_pcont], dim=0)
+                            all_fld = torch.cat(
+                                [hp_fld.reshape(B * K, -1), bc_fld], dim=0)
+                            all_emb = self.model.encode_turn(all_ids, all_cont, all_fld)
+                            hist_emb = all_emb[:B * K].reshape(B, K, -1)
+                            cur_emb = all_emb[B * K:]
+                        hist_emb = hist_emb * valid.to(self.device).unsqueeze(-1)
                         hpa = bc_dataset["prev_acts"][safe].to(self.device)
                         hpa = torch.where(valid.to(self.device), hpa,
                                           torch.full_like(hpa, NUM_ACTIONS))
@@ -382,6 +388,9 @@ class PPOTrainer:
                                           torch.zeros_like(hpr))
                         bc_pa = bc_dataset["prev_acts"][bc_perm].to(self.device)
                         bc_pr = bc_dataset["prev_rews"][bc_perm].to(self.device)
+                        if bc_dataset.get("hist_embs") is not None:
+                            cur_emb = self.model.encode_turn(
+                                bc_pids, bc_pcont, bc_fld)
                         bc_out = self.model.forward(
                             bc_pids, bc_pcont, bc_fld, bc_amask,
                             history_embs=hist_emb, history_mask=valid.to(self.device),

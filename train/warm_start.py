@@ -105,14 +105,36 @@ def collect_heuristic_games(
     return out_games, out_acts, out_vals, out_prev_acts, out_prev_rews
 
 
-def _temporal_bc_forward(model, pids, pcont, fld, amask, hist_idx,
-                         prev_acts, prev_rews, device, context_len, mb):
-    """End-to-end temporal BC forward for a minibatch of dataset indices.
+def _encode_all_turns(model, pids, pcont, fld, batch=4096, device=None):
+    """Encode every sample's turn embedding in one pass (no_grad, batched).
 
-    Gathers each sample's K-turn raw-feature history from the FULL dataset
-    arrays (via hist_idx rows, -1 = pad), encodes history + current turn in
-    one batched pass (so gradients flow through the whole temporal chain),
-    and feeds the causal stack with prev-action/reward tokens per position.
+    Used for history-window conditioning during temporal BC: the history of a
+    sample is gathered from this cache, so we encode N turns ONCE per epoch
+    instead of ~K×N times (48× redundancy). The CURRENT turn of each sample is
+    still encoded in-batch with gradients (encoder learns via the decision
+    path); history is conditioning and its embeddings are recomputed fresh at
+    the start of every epoch.
+    """
+    with torch.no_grad():
+        embs = []
+        for i in range(0, pids.shape[0], batch):
+            ids = pids[i:i+batch].to(device)
+            cont = pcont[i:i+batch].to(device)
+            fld = fld[i:i+batch].to(device)
+            embs.append(model.encode_turn(ids, cont, fld).cpu())
+        return torch.cat(embs, dim=0)  # (N, temp_dim)
+
+
+def _temporal_bc_forward(model, pids, pcont, fld, amask, hist_idx,
+                         prev_acts, prev_rews, device, context_len, mb,
+                         emb_cache=None):
+    """Temporal BC forward for a minibatch of dataset indices.
+
+    History (K raw-feature turns per sample) is gathered from `emb_cache`
+    (per-epoch precomputed turn embeddings, recomputed fresh each epoch so the
+    encoder's drift from the previous epoch is respected) — see
+    _encode_all_turns. The current turn is encoded in-batch so gradients flow
+    through the decision path; the temporal stack sees both.
     """
     B = mb.shape[0]
     K = context_len
@@ -122,24 +144,26 @@ def _temporal_bc_forward(model, pids, pcont, fld, amask, hist_idx,
     valid = h >= 0
     safe = h.clamp(min=0)
 
-    hp_ids = pids[safe].to(dev)                 # (B, K, 2, 6, 7)
-    hp_cont = pcont[safe].to(dev)               # (B, K, 2, 6, CONT)
-    hp_fld = fld[safe].to(dev)                  # (B, K, FIELD_DIM)
-    v = valid.to(dev).unsqueeze(-1)             # (B, K, 1)
-    hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
-    hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
-    hp_fld = hp_fld * v
+    if emb_cache is not None:
+        hist_emb = emb_cache[safe].to(dev)      # (B, K, temp_dim) — padded
+        # rows are 0-embeddings (row 0 is the pad embedding) — masked below
+    else:
+        # Fallback: gather raw features and encode (slow; used only if no cache)
+        hp_ids = pids[safe].to(dev)
+        hp_cont = pcont[safe].to(dev)
+        hp_fld = fld[safe].to(dev)
+        v = valid.to(dev).unsqueeze(-1)
+        hp_ids = hp_ids * v.unsqueeze(-1).unsqueeze(-1)
+        hp_cont = hp_cont * v.unsqueeze(-1).unsqueeze(-1)
+        hp_fld = hp_fld * v
+        all_ids = torch.cat([hp_ids.reshape(B * K, 2, 6, 7)], dim=0)
+        all_cont = torch.cat([hp_cont.reshape(B * K, 2, 6, -1)], dim=0)
+        all_fld = torch.cat([hp_fld.reshape(B * K, -1)], dim=0)
+        all_emb = model.encode_turn(all_ids, all_cont, all_fld)
+        hist_emb = all_emb.reshape(B, K, -1)
 
-    # Encode history + current in ONE batched pass
-    cur_ids = pids[mb].to(dev)
-    cur_cont = pcont[mb].to(dev)
-    cur_fld = fld[mb].to(dev)
-    all_ids = torch.cat([hp_ids.reshape(B * K, 2, 6, 7), cur_ids], dim=0)
-    all_cont = torch.cat([hp_cont.reshape(B * K, 2, 6, -1), cur_cont], dim=0)
-    all_fld = torch.cat([hp_fld.reshape(B * K, -1), cur_fld], dim=0)
-    all_emb = model.encode_turn(all_ids, all_cont, all_fld)   # (B*(K+1), D)
-    hist_emb = all_emb[:B * K].reshape(B, K, -1)
-    cur_emb = all_emb[B * K:]
+    cur_emb = model.encode_turn(pids[mb].to(dev), pcont[mb].to(dev),
+                                fld[mb].to(dev))       # (B, temp_dim) w/ grad
 
     # Per-position prev-action/reward for history (gathered like features)
     hpa = prev_acts[safe].to(dev)
@@ -148,9 +172,11 @@ def _temporal_bc_forward(model, pids, pcont, fld, amask, hist_idx,
     hpr = torch.where(valid.to(dev), hpr, torch.zeros_like(hpr))
     pa = prev_acts[mb].to(dev)
     pr = prev_rews[mb].to(dev)
+    # padded history rows attend only to themselves (finite); zero their embs
+    hist_emb = hist_emb * valid.to(dev).unsqueeze(-1)
 
     return model.forward(
-        cur_ids, cur_cont, cur_fld, amask[mb].to(dev),
+        pids[mb].to(dev), pcont[mb].to(dev), fld[mb].to(dev), amask[mb].to(dev),
         history_embs=hist_emb, history_mask=valid.to(dev),
         prev_action=pa, prev_reward=pr, cur_emb=cur_emb,
         hist_prev_actions=hpa, hist_prev_rewards=hpr,
@@ -307,12 +333,17 @@ def main():
         if args.temporal:
             # Manual batching: we need dataset indices (row i -> hist_idx[i])
             # to gather the K-turn history; the shuffled DataLoader destroys them.
+            # History embeddings recomputed once per epoch (48× redundancy cut;
+            # current turn still encoded in-batch with gradients).
+            emb_cache = _encode_all_turns(model, pids, pcont, fld,
+                                          batch=4096, device=device)
             order = torch.randperm(n_total)
             for start in range(0, n_total, args.batch_size):
                 mb = order[start:start + args.batch_size]
                 out = _temporal_bc_forward(
                     model, pids, pcont, fld, amask, hist_idx,
                     prev_acts_t, prev_rews_t, device, args.context_len, mb,
+                    emb_cache=emb_cache,
                 )
                 lg = out.policy_logits
                 pol_loss = F.cross_entropy(lg, acts_t[mb])
