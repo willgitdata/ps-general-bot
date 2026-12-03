@@ -389,14 +389,24 @@ def main():
     vocabs = VocabSet.build(gen=9)
     featurizer = build_featurizer(vocabs)
 
-    # Infer model architecture from the resume checkpoint so flags can't drift
-    # from the warm-start config (defaults here are 2 layers; warm ckpts are 3).
+    # Infer model architecture so flags can't drift from the config that
+    # actually produced the resumed weights. Order: latest.pt's own config
+    # (resume) > warm state_dict shape (fresh warm start) > CLI defaults.
     resume_path = Path(args.resume_ckpt) if args.resume_ckpt else None
-    if resume_path is not None and resume_path.exists() and not (ckpt_dir / "latest.pt").exists():
+    latest_path = ckpt_dir / "latest.pt"
+    if latest_path.exists():
+        _rck = torch.load(latest_path, map_location="cpu", weights_only=False)
+        _cfg = _rck.get("config", {}) or {}
+        args.d_model = _cfg.get("d_model", args.d_model)
+        args.n_layers = _cfg.get("n_layers", args.n_layers)
+        args.embed_dim = _cfg.get("embed_dim", args.embed_dim)
+        logger.info(f"resume arch from latest.pt config: d_model={args.d_model} "
+                    f"n_layers={args.n_layers} embed_dim={args.embed_dim}")
+    elif resume_path is not None and resume_path.exists():
+        import re as _re
         _rck = torch.load(resume_path, map_location="cpu", weights_only=False)
         _sd = _rck.get("model", _rck)
         if isinstance(_sd, dict):
-            import re as _re
             _layer_ids = sorted({int(_re.match(
                 r"transformer\.layers\.(\d+)\.self_attn\.in_proj_weight", k).group(1))
                 for k in _sd if _re.match(
