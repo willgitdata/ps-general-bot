@@ -272,6 +272,33 @@ class PPOTrainer:
 
         indices = torch.arange(N)
 
+        # KL-ref target: the reference model is FROZEN and the batch is FIXED
+        # within this epoch, so precompute ref logits ONCE (vectorized over the
+        # full batch in chunks) instead of re-running the temporal stack per
+        # minibatch — a ~2x wall-clock cut for temporal runs with kl_ref>0.
+        ref_logits = None
+        if self.ref_model is not None and cfg.kl_ref_coef > 0:
+            chunk = cfg.minibatch_size * 4
+            with torch.no_grad():
+                ref_parts = []
+                for s in range(0, N, chunk):
+                    e = min(s + chunk, N)
+                    if temporal and hasattr(self.ref_model, "temp_dim"):
+                        h_embs, h_mask = gather_history(turn_embs, hist_idx[s:e], self.device)
+                        r_out = self.ref_model.forward(
+                            pids[s:e], pcont[s:e], field[s:e], amask[s:e],
+                            history_embs=h_embs, history_mask=h_mask,
+                            prev_action=prev_acts[s:e], prev_reward=prev_rews[s:e],
+                        )
+                    else:
+                        r_out = self.ref_model.forward(
+                            pids[s:e], pcont[s:e], field[s:e], amask[s:e]
+                        )
+                    ref_parts.append(r_out.policy_logits.detach())
+                ref_logits = torch.cat(ref_parts, dim=0)
+                del ref_parts
+        ref_out_logits = None  # stateless fallback kept for the loss branch
+
         for epoch in range(cfg.ppo_epochs):
             # Shuffle
             perm = torch.randperm(N)
@@ -323,22 +350,16 @@ class PPOTrainer:
                 # --- KL-to-warm-reference regularization (best practice:
                 #     tether the online policy to the pretrained base so RL
                 #     doesn't destroy the warm-start skills) ---
+                # ref model is FROZEN and the batch is FIXED within an epoch:
+                # its logits are precomputed once per epoch (below the loop)
+                # and gathered per minibatch — no per-step temporal forward.
                 kl_ref = torch.tensor(0.0, device=self.device)
                 if self.ref_model is not None and cfg.kl_ref_coef > 0:
-                    with torch.no_grad():
-                        if temporal and hasattr(self.ref_model, "temp_dim"):
-                            ref_out = self.ref_model.forward(
-                                pids[mb_idx], pcont[mb_idx], field[mb_idx],
-                                amask[mb_idx],
-                                history_embs=hist_embs, history_mask=hist_mask,
-                                prev_action=prev_acts[mb_idx], prev_reward=prev_rews[mb_idx],
-                            )
-                        else:
-                            ref_out = self.ref_model.forward(
-                                pids[mb_idx], pcont[mb_idx], field[mb_idx], amask[mb_idx]
-                            )
                     kl_ref = kl_to_ref(
-                        net_out.policy_logits, ref_out.policy_logits, amask[mb_idx]
+                        net_out.policy_logits,
+                        ref_logits[mb_idx] if ref_logits is not None
+                        else ref_out_logits,  # fallback (stateless path)
+                        amask[mb_idx],
                     )
 
                 # --- BC replay: warm-start demos kept in the online batch ---
