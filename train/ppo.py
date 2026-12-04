@@ -77,24 +77,29 @@ def build_history_indices(records: list, context_len: int, n_steps_so_far: int =
     Steps are visited in game order (records in order, steps in order), so the
     previous K turns of step i are simply steps i-K..i-1, clamped to the
     current game's start.
+
+    Vectorized per record (was: per-step loop with a fresh np.full row and an
+    inner range loop — O(N*K) Python ops; at 300k steps x 48 context that is
+    tens of millions of interpreter iterations every epoch).
     """
     import numpy as np
-    idx = []
+    rows: list[np.ndarray] = []
+    base = n_steps_so_far
     for rec in records:
         L = len(rec.steps)
         if L == 0:
             continue
-        # game_start_in_flat = the index of this game's first step
+        rec_rows = np.full((L, context_len), -1, dtype=np.int64)
         for i in range(L):
-            row = np.full(context_len, -1, dtype=np.int64)
-            lo = max(i - context_len, 0)          # clamp to game start
-            # rows: positions (i - context_len) .. (i - 1) -> flat idx lo..i-1
-            src = n_steps_so_far + lo              # first flat index of this window
-            for k in range(i - lo):
-                row[context_len - 1 - k] = n_steps_so_far + (i - 1 - k)
-            idx.append(row)
-        n_steps_so_far += L
-    return torch.tensor(np.stack(idx), dtype=torch.long) if idx else torch.zeros(0, context_len, dtype=torch.long)
+            w = min(i, context_len)          # window length actually available
+            if w > 0:
+                # right-align the w preceding flat indices: base+i-w .. base+i-1
+                lo = i - w
+                rec_rows[i, context_len - w:] = np.arange(base + lo, base + i)
+        rows.append(rec_rows)
+        base += L
+    return torch.tensor(np.concatenate(rows) if rows else np.zeros((0, context_len), dtype=np.int64),
+                        dtype=torch.long)
 
 
 def gather_history(embs: torch.Tensor, hist_indices: torch.Tensor,
@@ -215,6 +220,34 @@ class PPOTrainer:
         self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
             self.optimizer, T_0=1000, T_mult=2
         )
+        self._rng = torch.Generator()
+        self._rng.manual_seed(0)
+
+    # ------------------------------------------------------------------
+    # Exact-resume state (production: a resumed run must be a true
+    # continuation — AdamW moments + LR schedule + RNG, not a restart).
+    # ------------------------------------------------------------------
+    def state_dict(self) -> dict:
+        return {
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "rng": self._rng.get_state().clone(),
+        }
+
+    def load_state_dict(self, sd: dict):
+        if "optimizer" in sd:
+            self.optimizer.load_state_dict(sd["optimizer"])
+        if "scheduler" in sd:
+            self.scheduler.load_state_dict(sd["scheduler"])
+        if "rng" in sd:
+            self._rng.set_state(torch.ByteTensor(sd["rng"]).clone())
+
+    def set_seed(self, seed: int):
+        """Deterministic minibatch shuffling (called with the run seed)."""
+        self._rng.manual_seed(seed)
+
+    def _shuffle_indices(self, n: int) -> torch.Tensor:
+        return torch.randperm(n, generator=self._rng)
 
     def train_on_batch(self, batch: RolloutBatch,
                        bc_dataset: Optional[dict] = None,
@@ -300,8 +333,8 @@ class PPOTrainer:
         ref_out_logits = None  # stateless fallback kept for the loss branch
 
         for epoch in range(cfg.ppo_epochs):
-            # Shuffle
-            perm = torch.randperm(N)
+            # Shuffle (seeded: deterministic across runs with the same seed)
+            perm = self._shuffle_indices(N)
 
             for start in range(0, N, cfg.minibatch_size):
                 end = min(start + cfg.minibatch_size, N)
@@ -459,6 +492,18 @@ class PPOTrainer:
                 self.optimizer.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.model.parameters(), cfg.max_grad_norm)
+                # Production guard: a NaN gradient means the run is already
+                # poisoned (NaN policy logits, corrupted embeddings, or a
+                # structural mask bug). Abort loudly instead of writing a
+                # silently-broken checkpoint that looks healthy in the log.
+                finite = all(torch.isfinite(p.grad).all() for p in self.model.parameters()
+                             if p.grad is not None) and torch.isfinite(loss)
+                if not finite:
+                    raise FloatingPointError(
+                        f"NaN/Inf in loss or gradients (loss={loss.item()}); "
+                        "aborting to avoid writing a corrupt checkpoint. "
+                        "Check masks, embeddings, and history padding."
+                    )
                 self.optimizer.step()
 
                 # Track metrics

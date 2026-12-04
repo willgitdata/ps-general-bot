@@ -115,12 +115,15 @@ def _collect_slice(args_dict, step_games, worker_seed):
     p2 = nn_policy(model, featurizer, device, temperature=args_dict["temperature"],
                    temporal=temporal, context_len=context_len)
     heur_opp_frac = args_dict["heur_opp_frac"]
+    rng = random.Random(worker_seed)  # deterministic: mirror-vs-heur is a
+    # pure function of the worker seed, not the process-global RNG state
+    # (spawn workers were seeded from OS entropy -> runs were unreproducible).
     records: list[GameRecord] = []
     for g in range(step_games):
         seed = worker_seed + g
         team1, team2 = sample_team_pair(seed)
         state = build_state(team1, team2)
-        use_heur = (random.random() < heur_opp_frac)
+        use_heur = (rng.random() < heur_opp_frac)
         p2_opp = heur if use_heur else p2
         rec = play_game(state, p1, p2_opp, collect_from_p1=True,
                         tag=f"w{worker_seed + g}", max_turns=200, record_steps=True)
@@ -377,6 +380,25 @@ def compute_gae_local(rewards, values, dones, gamma, gae_lambda):
 
 
 # ---------------------------------------------------------------------------
+# Atomic checkpointing
+# ---------------------------------------------------------------------------
+
+def _atomic_torch_save(obj, path: Path):
+    """Write a torch checkpoint atomically (tmp file + rename).
+
+    A direct torch.save to latest.pt can leave a truncated file on kill
+    mid-write (observed: killed runs left an unloadable latest.pt and
+    silently lost the whole run on the next resume attempt). Rename is
+    atomic on POSIX, so a crash leaves either the old or the new file.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
 # Main training loop
 # ---------------------------------------------------------------------------
 
@@ -392,6 +414,11 @@ def main():
     ap.add_argument("--minibatch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--eval-temperature", type=float, default=0.0,
+                    help="temperature for in-loop vs-heuristic eval. Default 0.0 "
+                         "= greedy argmax (the honest ruler; the skill says "
+                         "stochastic-temp evals overstate win rate by ~10pp). "
+                         "Set >0 only for a progress hint.")
     ap.add_argument("--d-model", type=int, default=128)
     ap.add_argument("--n-layers", type=int, default=2)
     ap.add_argument("--embed-dim", type=int, default=48)
@@ -458,8 +485,22 @@ def main():
         args.d_model = _cfg.get("d_model", args.d_model)
         args.n_layers = _cfg.get("n_layers", args.n_layers)
         args.embed_dim = _cfg.get("embed_dim", args.embed_dim)
+        # Restore ALL arch flags from the saved config so a resume does not
+        # depend on the user re-passing every flag correctly. A resumed
+        # temporal run must rebuild the SAME architecture (previous bug:
+        # only the three stateless dims were restored; omitting --temporal/
+        # --temp-layers/--twohot-bins on the resume command built a wrong
+        # model and crashed loading weights).
+        args.temporal = bool(_cfg.get("temporal", args.temporal))
+        args.temp_dim = _cfg.get("temp_dim", args.temp_dim)
+        args.temp_layers = _cfg.get("temp_layers", args.temp_layers)
+        args.context_len = _cfg.get("context_len", args.context_len)
+        args.twohot_bins = _cfg.get("twohot_bins", args.twohot_bins)
         logger.info(f"resume arch from latest.pt config: d_model={args.d_model} "
-                    f"n_layers={args.n_layers} embed_dim={args.embed_dim}")
+                    f"n_layers={args.n_layers} embed_dim={args.embed_dim} "
+                    f"temporal={args.temporal} temp_dim={args.temp_dim} "
+                    f"temp_layers={args.temp_layers} context_len={args.context_len} "
+                    f"twohot_bins={args.twohot_bins}")
     elif resume_path is not None and resume_path.exists():
         import re as _re
         _rck = torch.load(resume_path, map_location="cpu", weights_only=False)
@@ -553,10 +594,25 @@ def main():
     warm_ckpt = Path(args.resume_ckpt) if args.resume_ckpt else None
     latest = ckpt_dir / "latest.pt"
     start_epoch = 0
+    history: list = []
     if latest.exists():
         ck = torch.load(latest, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
         start_epoch = ck["epoch"] + 1
+        # Exact continuation: restore AdamW moments + LR schedule + RNG state
+        # so a resumed run is not effectively a restart with different
+        # optimizer state (previous bug: only model weights were loaded).
+        if "trainer" in ck:
+            try:
+                trainer.load_state_dict(ck["trainer"])
+            except Exception as e:  # noqa: BLE001 — old checkpoints without
+                logger.warning(f"trainer state not restored ({e}); "
+                               "continuing with fresh optimizer")
+        else:
+            logger.warning("checkpoint has no 'trainer' state — resuming with "
+                           "a fresh optimizer (AdamW moments lost)")
+        if "history" in ck:
+            history = ck["history"]
         logger.info(f"resumed from epoch {start_epoch - 1}")
     elif warm_ckpt is not None and warm_ckpt.exists():
         ck = torch.load(warm_ckpt, map_location=device, weights_only=False)
@@ -565,7 +621,7 @@ def main():
         model.load_state_dict(state)
         logger.info(f"warm-started from {warm_ckpt} (bc_acc={ck.get('bc_acc', '?')})")
 
-    history = []
+    trainer.set_seed(args.seed + start_epoch * 1000)
 
     # BC-replay dataset: warm-start demos kept in the online batch (best
     # practice: demos remain in the buffer throughout RL).
@@ -579,6 +635,10 @@ def main():
             logger.warning(f"--bc-replay-coef >0 but no {bc_path}; skipping replay")
 
     heur = heuristic_policy()
+
+    # Shared checkpoint path for worker/eval weight handoff (set once here so
+    # both the collect and eval branches reference the same file).
+    cur_path = ckpt_dir / "collect_model.pt"
 
     for epoch in range(start_epoch, args.epochs):
         t0 = time.time()
@@ -594,10 +654,13 @@ def main():
             cur_path = ckpt_dir / "collect_model.pt"
             cur_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"model": model.state_dict()}, cur_path)
+            t_collect0 = time.time()
             records = _collect_parallel(args.games, args, epoch, str(cur_path),
                                         device)
+            t_collect = time.time() - t_collect0
         else:
             records: list[GameRecord] = []
+            t_collect0 = time.time()
             for g in range(args.games):
                 seed = args.seed * 100000 + epoch * 1000 + g
                 team1, team2 = sample_team_pair(seed)
@@ -608,6 +671,7 @@ def main():
                                 tag=f"e{epoch}g{g}", max_turns=200,
                                 record_steps=True)
                 records.append(rec)
+            t_collect = time.time() - t_collect0
 
         batch = records_to_batch_dict(records, cfg,
                                       context_len=args.context_len if args.temporal else 0)
@@ -623,9 +687,12 @@ def main():
 
         if batch is not None:
             model.train()
+            t_train0 = time.time()
             metrics = trainer.train_on_batch(batch, bc_dataset=bc_dataset,
                                              bc_coef=args.bc_replay_coef)
+            ep["train_s"] = round(time.time() - t_train0, 1)
             ep.update({k: v for k, v in metrics.items() if isinstance(v, (int, float))})
+        ep["collect_s"] = round(t_collect, 1)
 
         # Per-epoch: precompute BC-dataset history embeddings for temporal BC
         # replay (48x redundancy cut vs encoding per minibatch). The embed is a
@@ -643,11 +710,16 @@ def main():
         # vs-heuristic eval (headless, honest M1 ruler: same algorithm + chart)
         if (epoch + 1) % args.eval_freq == 0:
             model.eval()
-            pnn = nn_policy(model, featurizer, device, temperature=0.3,
+            pnn = nn_policy(model, featurizer, device, temperature=args.eval_temperature,
                             temporal=args.temporal, context_len=args.context_len)
             pheur = heuristic_policy()
             wins = 0
             if args.workers > 1:
+                # IMPORTANT: the eval pool loads weights from collect_model.pt —
+                # re-save the model AFTER training so the eval measures the
+                # just-updated policy, not the pre-training snapshot. (Off-by-
+                # one-epoch skew: the old code evaluated the pre-training model.)
+                _atomic_torch_save({"model": model.state_dict()}, cur_path)
                 ev_slices = []
                 base = args.seed * 100000 + epoch * 1000 + 99999
                 chunk = max(1, args.eval_games // args.workers)
@@ -659,6 +731,7 @@ def main():
                     remaining -= n
                     w += 1
                 ctx = mp.get_context("spawn")
+                t_eval0 = time.time()
                 with ctx.Pool(min(args.workers, len(ev_slices)),
                               initializer=_worker_init,
                               initargs=(str(cur_path), device, args.d_model,
@@ -666,10 +739,12 @@ def main():
                                         args.temp_dim, args.temp_layers,
                                         args.context_len, args.twohot_bins)) as pool:
                     results = pool.starmap(_eval_slice, ev_slices)
+                ep["eval_s"] = round(time.time() - t_eval0, 1)
                 wins = sum(r[0] for r in results)
                 eval_games_run = sum(r[1] for r in results)
             else:
                 eval_games_run = 0
+                t_eval0 = time.time()
                 for g in range(args.eval_games):
                     seed = args.seed * 100000 + epoch * 1000 + 99999 + g
                     team1, team2 = sample_team_pair(seed)
@@ -678,30 +753,36 @@ def main():
                                     tag=f"ev{g}", max_turns=200, record_steps=False)
                     wins += 1 if rec.won else 0
                     eval_games_run += 1
+                ep["eval_s"] = round(time.time() - t_eval0, 1)
             ep["heur_wins"] = wins
             ep["heur_games"] = eval_games_run
-            ep["heur_win_rate"] = wins / eval_games_run
+            ep["heur_win_rate"] = wins / max(eval_games_run, 1)
             logger.info(
                 f"epoch {epoch}: sp_winrate={ep['selfplay_win_rate']:.2f} "
                 f"steps={ep['steps']} turns={ep['avg_turns']:.0f} "
-                f"vs_heuristic={wins}/{eval_games_run} ({100*wins/eval_games_run:.0f}%) "
-                f"elapsed={time.time()-t0:.0f}s")
+                f"vs_heuristic={wins}/{eval_games_run} ({100*wins/max(eval_games_run,1):.0f}%) "
+                f"collect={ep['collect_s']:.0f}s train={ep.get('train_s', 0):.0f}s "
+                f"eval={ep.get('eval_s', 0):.0f}s elapsed={time.time()-t0:.0f}s")
         else:
             logger.info(
                 f"epoch {epoch}: sp_winrate={ep['selfplay_win_rate']:.2f} "
                 f"steps={ep['steps']} turns={ep['avg_turns']:.0f} "
-                f"elapsed={time.time()-t0:.0f}s")
+                f"collect={ep['collect_s']:.0f}s train={ep.get('train_s', 0):.0f}s "
+                f"eval={ep.get('eval_s', 0):.0f}s elapsed={time.time()-t0:.0f}s")
 
         history.append(ep)
-        torch.save({
+        ckpt_payload = {
             "model": model.state_dict(),
             "epoch": epoch,
             "config": args.__dict__,
             "history": history,
-        }, latest)
+            "trainer": trainer.state_dict(),
+        }
+        _atomic_torch_save(ckpt_payload, latest)
         if (epoch + 1) % 5 == 0:
-            torch.save({"model": model.state_dict(), "epoch": epoch},
-                       ckpt_dir / f"epoch_{epoch:04d}.pt")
+            _atomic_torch_save(
+                {"model": model.state_dict(), "epoch": epoch},
+                ckpt_dir / f"epoch_{epoch:04d}.pt")
 
         with open(ckpt_dir / "history.json", "w") as f:
             json.dump(history, f, indent=1)
